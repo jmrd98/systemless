@@ -238,7 +238,18 @@ fn ppc_serial_compat(
     };
     match operation {
         PpcSerialOperation::CloseDriver => {
-            let closed = serial_driver.with_mut(|driver| driver.close_ref(refnum));
+            let (closed, pending_pb) = serial_driver.with_mut(|driver| {
+                let pending_pb = if reference.side == crate::trap::serial::SerialSide::Output {
+                    driver.cancel_pending_read(reference.port)
+                } else {
+                    None
+                };
+                (driver.close_ref(refnum), pending_pb)
+            });
+            if let Some(pb) = pending_pb {
+                let _ = memory.write_u16_be(pb + 16, (-27i16) as u16);
+                let _ = memory.write_u32_be(pb + 40, 0);
+            }
             PpcImportAction::Return(ppc_i16_result(if closed { 0 } else { NOT_OPEN_ERR }))
         }
         PpcSerialOperation::KillIO => {

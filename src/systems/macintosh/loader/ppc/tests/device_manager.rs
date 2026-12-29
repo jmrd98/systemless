@@ -166,24 +166,43 @@ fn close_driver_releases_serial_refnum() {
         .serial_driver
         .with_mut(|driver| driver.enable_for_test());
     let region = PPC_DATA_BASE + 0x1800;
-    loaded.memory.add_region(region, vec![0; 0x100]);
-    let name = region;
-    let refnum_out = region + 0x40;
-    write_ppc_pstring(&mut loaded.memory, name, b".AOut");
-    loaded.cpu.gpr[3] = name;
-    loaded.cpu.gpr[4] = refnum_out;
+    loaded.memory.add_region(region, vec![0; 0x400]);
+    let output_name = region;
+    let output_ref_out = region + 0x40;
+    write_ppc_pstring(&mut loaded.memory, output_name, b".AOut");
+    loaded.cpu.gpr[3] = output_name;
+    loaded.cpu.gpr[4] = output_ref_out;
     run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
-    let refnum = loaded.memory.read_u16_be(refnum_out).unwrap();
+    let output_ref = loaded.memory.read_u16_be(output_ref_out).unwrap();
 
-    loaded.cpu.gpr[3] = refnum as u32;
+    let input_name = region + 0x80;
+    let input_ref_out = region + 0xc0;
+    write_ppc_pstring(&mut loaded.memory, input_name, b".AIn");
+    loaded.cpu.gpr[3] = input_name;
+    loaded.cpu.gpr[4] = input_ref_out;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
+    let input_ref = loaded.memory.read_u16_be(input_ref_out).unwrap();
+
+    let pending_pb = region + 0x200;
+    loaded.memory.write_u32_be(pending_pb + 12, region + 0x380).unwrap();
+    loaded.memory.write_u16_be(pending_pb + 24, input_ref).unwrap();
+    loaded.memory.write_u32_be(pending_pb + 32, region + 0x300).unwrap();
+    loaded.memory.write_u32_be(pending_pb + 36, 4).unwrap();
+    loaded.cpu.gpr[3] = pending_pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
+    assert_eq!(loaded.memory.read_u16_be(pending_pb + 16), Some(1));
+
+    loaded.cpu.gpr[3] = output_ref as u32;
     run_test_import(
         &mut loaded,
         PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::CloseDriver),
     );
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u16_be(pending_pb + 16), Some((-27i16) as u16));
+    assert_eq!(loaded.memory.read_u32_be(pending_pb + 40), Some(0));
 
-    loaded.cpu.gpr[3] = refnum as u32;
+    loaded.cpu.gpr[3] = output_ref as u32;
     run_test_import(
         &mut loaded,
         PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::CloseDriver),
