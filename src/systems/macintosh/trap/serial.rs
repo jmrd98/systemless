@@ -91,6 +91,7 @@ impl SerialDriverState {
                 self.ports[reference.port].config_word = config;
                 NO_ERR
             }
+            9 => NO_ERR,
             _ => CONTROL_ERR,
         }
     }
