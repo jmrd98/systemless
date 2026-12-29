@@ -38,6 +38,7 @@ struct SerialPortState {
     config_word: u16,
     baud_rate: u16,
     input: VecDeque<u8>,
+    output: Vec<u8>,
     cumulative_errors: u16,
     pending_read: Option<SerialPendingRead>,
 }
@@ -125,6 +126,16 @@ impl SerialDriverState {
     pub(crate) fn take_input(&mut self, port: usize, max: usize) -> Vec<u8> {
         let available = self.ports[port].input.len().min(max);
         self.ports[port].input.drain(..available).collect()
+    }
+
+    pub(crate) fn write_output(&mut self, port: usize, bytes: &[u8]) -> usize {
+        self.ports[port].output.extend_from_slice(bytes);
+        bytes.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn output_bytes(&self, port: usize) -> &[u8] {
+        &self.ports[port].output
     }
 
     pub(crate) fn queue_read(

@@ -15188,3 +15188,26 @@ fn serial_killio_control_returns_noerr() {
         SERIAL_NO_ERR
     );
 }
+
+#[test]
+fn serial_pbwrite_delivers_bytes_to_peer() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let buffer = bus.alloc(5);
+    bus.write_bytes(buffer, b"hello");
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, output as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, 5);
+    bus.write_word(pb + 16, 0x7FFF);
+    bus.write_long(pb + 40, 0x7777);
+
+    call(&mut disp, false, 0x03, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(pb + 40), 5);
+    assert_eq!(disp.serial_driver.output_bytes(0), b"hello");
+}
