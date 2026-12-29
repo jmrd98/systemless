@@ -15332,3 +15332,20 @@ fn serial_close_tears_down_channel() {
     assert_ne!(cpu.read_reg(Register::D0), 0, "write on closed serial ref fails");
     assert!(disp.pending_file_completions.is_empty());
 }
+
+#[test]
+fn serial_input_control_and_status_require_output_open() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let input = open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AIn");
+    let mut param = [0u8; 12];
+    param[0..2].copy_from_slice(&0xCC0Au16.to_be_bytes());
+
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, input, 8, param),
+        SERIAL_NOT_OPEN_ERR
+    );
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 2, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+}
