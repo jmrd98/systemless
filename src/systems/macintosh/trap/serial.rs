@@ -93,6 +93,7 @@ impl SerialDriverState {
             }
             9 => NO_ERR,
             10 | 11 | 12 | 14 | 16 | 17 | 18 | 19 | 20 | 27 | 28 | 30 | 31 => NO_ERR,
+            115 | 230 | 0x4A46 | 0x6A66 => NO_ERR,
             _ => CONTROL_ERR,
         }
     }
