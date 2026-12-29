@@ -234,7 +234,20 @@ impl SerialDriverState {
         }
         match cs_code {
             2 => {
-                let count = self.ports[reference.port].input.len() as u32;
+                let state = &self.ports[reference.port];
+                let mut count = state.input.len() as u32;
+                #[cfg(unix)]
+                if let Some(file) = state.file.as_ref() {
+                    use std::os::unix::io::AsRawFd;
+                    let mut pending: libc::c_int = 0;
+                    // SAFETY: fd is owned by `file` and `pending` is valid.
+                    if unsafe {
+                        libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut pending)
+                    } == 0
+                    {
+                        count = count.saturating_add(pending.max(0) as u32);
+                    }
+                }
                 cs_param[0..4].copy_from_slice(&count.to_be_bytes());
                 NO_ERR
             }

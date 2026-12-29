@@ -15495,3 +15495,36 @@ fn unix_serial_pty_async_read_completes_on_poll() {
     );
     assert!(disp.pending_file_completions.is_empty());
 }
+
+#[test]
+#[cfg(unix)]
+fn unix_serial_pty_getbuf_reports_host_input() {
+    use std::io::Write;
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    master.write_all(b"abc").unwrap();
+
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 2, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_long(SERIAL_TEST_CS_PARAM), 3);
+
+    let read_buf = bus.alloc(3);
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, read_buf);
+    bus.write_long(pb + 36, 3);
+    call(&mut disp, false, 0x02, &mut cpu, &mut bus).unwrap();
+    assert_eq!(bus.read_bytes(read_buf, 3), b"abc");
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 2, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_long(SERIAL_TEST_CS_PARAM), 0);
+}
