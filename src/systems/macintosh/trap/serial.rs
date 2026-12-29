@@ -5,10 +5,11 @@
 //! settle port B. A port without a configured backend keeps the legacy
 //! synthetic-driver behavior until a runtime backend is installed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const NO_ERR: i16 = 0;
 const CONTROL_ERR: i16 = -17;
+const STATUS_ERR: i16 = -18;
 const NOT_OPEN_ERR: i16 = -28;
 const PARAM_ERR: i16 = -50;
 
@@ -36,6 +37,7 @@ struct SerialPortState {
     output_open: bool,
     config_word: u16,
     baud_rate: u16,
+    input: VecDeque<u8>,
 }
 
 impl SerialDriverState {
@@ -103,6 +105,25 @@ impl SerialDriverState {
                 NO_ERR
             }
             _ => CONTROL_ERR,
+        }
+    }
+
+    pub(crate) fn status(
+        &mut self,
+        reference: SerialRef,
+        cs_code: u16,
+        cs_param: &mut [u8; 12],
+    ) -> i16 {
+        if !self.ports[reference.port].output_open {
+            return NOT_OPEN_ERR;
+        }
+        match cs_code {
+            2 => {
+                let count = self.ports[reference.port].input.len() as u32;
+                cs_param[0..4].copy_from_slice(&count.to_be_bytes());
+                NO_ERR
+            }
+            _ => STATUS_ERR,
         }
     }
 
