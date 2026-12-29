@@ -1806,6 +1806,12 @@ pub struct FixtureRunnerConfig {
     pub screen_depth: u16,
     /// Optional initial screen geometry, bounded by the reference framebuffer.
     pub screen_size: Option<(u16, u16)>,
+    /// Optional host device path for the classic modem-port serial channel
+    /// (`.AIn`/`.AOut`). `None` keeps the legacy synthetic driver behavior.
+    pub serial_port_a: Option<std::path::PathBuf>,
+    /// Optional host device path for the classic printer-port serial channel
+    /// (`.BIn`/`.BOut`). `None` keeps the legacy synthetic driver behavior.
+    pub serial_port_b: Option<std::path::PathBuf>,
 }
 
 impl Default for FixtureRunnerConfig {
@@ -1820,6 +1826,8 @@ impl Default for FixtureRunnerConfig {
             addressing_32_bit: true,
             screen_depth: 8,
             screen_size: None,
+            serial_port_a: None,
+            serial_port_b: None,
         }
     }
 }
@@ -2187,6 +2195,12 @@ impl FixtureRunner {
         dispatcher.set_menu_bar_policy(config.menu_bar_policy);
         dispatcher.mmu_mode = u8::from(config.addressing_32_bit);
         dispatcher.set_ui_theme_id(config.ui_theme);
+        if let Some(path) = config.serial_port_a.clone() {
+            dispatcher.configure_serial_port_path(0, path);
+        }
+        if let Some(path) = config.serial_port_b.clone() {
+            dispatcher.configure_serial_port_path(1, path);
+        }
         let mut bus = MacMemoryBus::new(ram_size);
         bus.set_addressing_32_bit(config.addressing_32_bit);
         let mut profile = crate::machine_profile::reference_machine_profile();
@@ -4292,6 +4306,8 @@ impl FixtureRunner {
             addressing_32_bit: self.bus.addressing_32_bit(),
             screen_depth: self.config.screen_depth,
             screen_size: self.config.screen_size,
+            serial_port_a: self.config.serial_port_a.clone(),
+            serial_port_b: self.config.serial_port_b.clone(),
         };
         let menu_bar_policy = self.dispatcher.menu_bar_policy;
         let menu_bar_hidden = self.dispatcher.menu_bar_hidden;

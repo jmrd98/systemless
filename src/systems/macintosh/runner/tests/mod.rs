@@ -44,6 +44,7 @@ mod partition;
 mod ppc_app;
 mod process_lifecycle;
 mod relocation;
+mod serial;
 mod sound;
 mod thread;
 mod time;
