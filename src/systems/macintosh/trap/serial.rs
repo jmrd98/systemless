@@ -14,6 +14,8 @@ use crate::memory::MemoryBus;
 
 const NO_ERR: i16 = 0;
 const ABORT_ERR: i16 = -27;
+const READ_ERR: i16 = -19;
+const WRITE_ERR: i16 = -20;
 const CONTROL_ERR: i16 = -17;
 const OPEN_ERR: i16 = -23;
 const STATUS_ERR: i16 = -18;
@@ -85,6 +87,7 @@ struct SerialPortState {
     output: Vec<u8>,
     cumulative_errors: u16,
     pending_read: Option<SerialPendingRead>,
+    read_error: Option<i16>,
 }
 
 #[derive(Debug)]
@@ -108,6 +111,7 @@ impl SerialPortState {
             output: self.output.clone(),
             cumulative_errors: self.cumulative_errors,
             pending_read: None,
+            read_error: None,
         }
     }
 }
@@ -214,36 +218,32 @@ impl SerialDriverState {
         self.ports[port].input.extend(bytes);
     }
 
-    pub(crate) fn read_host_input(&mut self, port: usize, max: usize) -> Vec<u8> {
+    pub(crate) fn read_host_input(&mut self, port: usize, max: usize) -> Result<Vec<u8>, i16> {
         let Some(file) = self.ports[port].file.as_mut() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let mut buffer = vec![0u8; max];
-        match file.read(&mut buffer) {
-            Ok(read) => {
-                buffer.truncate(read);
-                buffer
+        match read_host_device(file, max) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => {
+                self.ports[port].read_error = Some(READ_ERR);
+                Err(READ_ERR)
             }
-            Err(_) => Vec::new(),
         }
     }
 
-    pub(crate) fn take_input(&mut self, port: usize, max: usize) -> Vec<u8> {
+    pub(crate) fn take_input(&mut self, port: usize, max: usize) -> Result<Vec<u8>, i16> {
         let state = &mut self.ports[port];
+        if let Some(error) = state.read_error.take() {
+            return Err(error);
+        }
         if !state.input.is_empty() {
             let available = state.input.len().min(max);
-            return state.input.drain(..available).collect();
+            return Ok(state.input.drain(..available).collect());
         }
         if let Some(file) = state.file.as_mut() {
-            let mut buffer = vec![0u8; max];
-            if let Ok(read) = file.read(&mut buffer) {
-                if read > 0 {
-                    buffer.truncate(read);
-                    return buffer;
-                }
-            }
+            return read_host_device(file, max).map_err(|_| READ_ERR);
         }
-        Vec::new()
+        Ok(Vec::new())
     }
 
     pub(crate) fn close_ref(&mut self, refnum: u16) -> bool {
@@ -256,6 +256,7 @@ impl SerialDriverState {
             port.file = None;
             port.input.clear();
             port.pending_read = None;
+            port.read_error = None;
         }
         true
     }
@@ -267,7 +268,7 @@ impl SerialDriverState {
     ) -> Result<usize, i16> {
         let state = &mut self.ports[port];
         if let Some(file) = state.file.as_mut() {
-            return file.write(bytes).map_err(|_| -59); // writErr
+            return file.write(bytes).map_err(|_| WRITE_ERR);
         }
         state.output.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -292,6 +293,12 @@ impl SerialDriverState {
             count,
             completion_addr,
         });
+    }
+
+    pub(crate) fn take_pending_read_error(&mut self, port: usize) -> Option<(u32, u32, i16)> {
+        let pending = self.ports[port].pending_read.take()?;
+        let error = self.ports[port].read_error.take().unwrap_or(READ_ERR);
+        Some((pending.parameter_block, pending.completion_addr, error))
     }
 
     pub(crate) fn cancel_pending_read(&mut self, port: usize) -> Option<(u32, u32)> {
@@ -357,15 +364,28 @@ impl SerialDriverState {
             }
             8 => {
                 let port = &mut self.ports[reference.port];
-                let mut status = [0u8; 8];
-                status[0..2].copy_from_slice(&port.cumulative_errors.to_be_bytes());
-                status[2] = u8::from(port.pending_read.is_some());
+                let status = [
+                    port.cumulative_errors as u8,
+                    0, // xOffSent
+                    u8::from(port.pending_read.is_some()),
+                    0, // wrPend
+                    0, // ctsHold
+                    0, // xOffHold
+                    0, // dsrHold
+                    0, // modemStatus
+                ];
                 port.cumulative_errors = 0;
                 cs_param[0..8].copy_from_slice(&status);
                 NO_ERR
             }
             9 => {
                 cs_param[0] = 9; // Second-generation SerialDMA driver version
+                NO_ERR
+            }
+            0x8000 => {
+                cs_param[0] = 9; // Second-generation SerialDMA driver version
+                cs_param[4..6].copy_from_slice(&0x1997u16.to_be_bytes());
+                cs_param[6..8].copy_from_slice(&0x0616u16.to_be_bytes());
                 NO_ERR
             }
             _ => STATUS_ERR,
@@ -400,6 +420,55 @@ impl SerialDriverState {
         for port in &mut self.ports {
             port.configured = true;
         }
+    }
+}
+
+fn read_host_device(file: &mut File, max: usize) -> std::io::Result<Vec<u8>> {
+    #[cfg(all(unix, feature = "serial-unix"))]
+    let disconnected = {
+        use std::os::unix::io::AsRawFd;
+
+        let mut readiness = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `file` owns the descriptor and `readiness` is writable.
+        let ready = unsafe { libc::poll(&mut readiness, 1, 0) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(Vec::new());
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            return Ok(Vec::new());
+        }
+        let disconnected = readiness.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+        if disconnected && readiness.revents & libc::POLLIN == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "serial peer disconnected",
+            ));
+        }
+        disconnected
+    };
+    #[cfg(not(all(unix, feature = "serial-unix")))]
+    let disconnected = false;
+
+    let mut buffer = vec![0u8; max];
+    match file.read(&mut buffer) {
+        Ok(0) if disconnected => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "serial peer disconnected",
+        )),
+        Ok(read) => {
+            buffer.truncate(read);
+            Ok(buffer)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(Vec::new()),
+        Err(error) => Err(error),
     }
 }
 
@@ -477,17 +546,33 @@ impl super::dispatch::TrapDispatcher {
     ) -> usize {
         let mut total = 0;
         for port in 0..2 {
-            let data = self.serial_driver.with_mut(|driver| {
-                let mut buffer = [0u8; 256];
-                driver.ports[port]
-                    .file
-                    .as_mut()
-                    .and_then(|file| file.read(&mut buffer).ok())
-                    .map(|read| buffer[..read].to_vec())
-                    .unwrap_or_default()
-            });
-            if !data.is_empty() {
-                total += self.serial_receive_input(bus, port, &data);
+            match self
+                .serial_driver
+                .with_mut(|driver| driver.read_host_input(port, 256))
+            {
+                Ok(data) if !data.is_empty() => {
+                    total += self.serial_receive_input(bus, port, &data);
+                }
+                Err(error) => {
+                    let pending = self.serial_driver.with_mut(|driver| {
+                        let pending = driver.ports[port].pending_read.take();
+                        if pending.is_some() {
+                            driver.ports[port].read_error = None;
+                        }
+                        pending
+                    });
+                    if let Some(pending) = pending {
+                        bus.write_long(pending.parameter_block + 40, 0);
+                        self.pending_file_completions.push_back(
+                            crate::process_context::PendingFileCompletion {
+                                parameter_block: pending.parameter_block,
+                                completion_addr: pending.completion_addr,
+                                result: error,
+                            },
+                        );
+                    }
+                }
+                Ok(_) => {}
             }
         }
         total

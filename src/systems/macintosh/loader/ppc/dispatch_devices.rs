@@ -316,8 +316,16 @@ fn ppc_serial_compat(
             let mut param = [0u8; 12];
             let result = serial_driver.with_mut(|driver| driver.status(reference, 8, &mut param));
             if result == 0 {
-                for (index, byte) in param.iter().take(8).enumerate() {
-                    let _ = memory.write_u8(pointer + index as u32, *byte);
+                let status = [
+                    param[0], // cumErrs
+                    param[1], // xOffSent
+                    param[2], // rdPend
+                    param[3], // wrPend
+                    param[4], // ctsHold
+                    param[5], // xOffHold
+                ];
+                for (index, byte) in status.into_iter().enumerate() {
+                    let _ = memory.write_u8(pointer + index as u32, byte);
                 }
             }
             PpcImportAction::Return(ppc_i16_result(result))

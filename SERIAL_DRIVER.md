@@ -36,6 +36,52 @@ Status: working design note for branch `feature/serial-driver` (fork `origin`).
   including unrelated regions; no mass-formatting was applied.
 
 
+## Comparative audit (2026-12-29)
+
+Scope: the implemented Device Manager serial path, compared against this document’s contract, Apple System 7.1 `Serial.h`, BasiliskII `serial.cpp` / `Unix/serial_unix.cpp`, and Snow’s SCC/bridge implementation. This is a source audit, not a claim of runtime differential parity. No implementation changes or new tests were made for the audit.
+
+### Comparative matrix
+
+| Area | Apple / contract | BasiliskII | Systemless | Snow |
+| --- | --- | --- | --- | --- |
+| API boundary | `Serial.h` defines classic serial controls and status structures; Device Manager operations are guest-visible contract. | Implements classic driver operations and Unix host device behavior. | 68K PB routes and PPC imports reach shared A/B state; convenience/status/control behavior has the gaps below. | SCC register model and bridge commands, not classic Device Manager `.AIn`/`.AOut` refnums or PB calls. |
+| Open / close | Classic driver refnums and operations. | Output open opens configured path; input open is a no-op; open I/O before output open returns `notOpenErr`; close tears down output channel. | Configured output opens the channel; input open is a no-op; shared state supports both sides. Mostly aligned. | Bridge enable/disable lifecycle is emulator-command based. Not an open/close parity oracle. |
+| Controls | `SerReset`, baud, handshake, break, and related controls have defined guest-visible results. | Applies supported configuration/control effects to host serial device; unsupported controls return documented errors. | Reset/baud values are stored but not applied to opened tty; some controls report success without corresponding BasiliskII side effects. Gap. | SCC register writes affect emulated UART/interrupt state; these are hardware-register semantics, not Device Manager control codes. |
+| Read/write | Guest observes result, actual count, bytes, completion. Classic `readErr` is -19; `writErr` is -20. | Host I/O errors complete with read/write errors; partial counts can be reported. | Sync host failures now map to `readErr`/`writErr`; nonblocking “no data” remains distinct. PTY closure and guest counts are covered by release tests. | SCC TX bytes queue then drain to bridge; bridge RX bytes inject into SCC when RX is enabled. Useful byte-path reference only. |
+| Async / cancellation | Device Manager queues PB requests FIFO before driver dispatch; pending requests complete once; KillIO cancels pending work with abort result. | Tracks read/write requests separately and resolves completion/cancellation. | One pending-read slot per port; additional same-direction requests can overwrite it. No pending-write model. KillIO handling does not cover full-duplex requests. Gap. | No PB request/completion or KillIO model. SCC RX/TX interrupts are not equivalent to Device Manager async completion. |
+| Status / version | Apple `SerStaRec` is six bytes. System 7.1 `OSTraps.a` `SerStatus` copies the first four `csParam` bytes and next two verbatim; BasiliskII's `sta*` offsets 0–5 match that order. | Writes the eight-byte PBStatus payload; `0x8000` returns version 9 and date 1997/06. | PBStatus writes eight bytes in BasiliskII order; PPC SerStatus copies the first six. `0x8000` returns the matching version/date. | SCC reports register/interrupt state such as RX availability, TX state, and DCD; not `SerStatus`/`SerGetBuf`. |
+| Snapshot / lifecycle | No snapshot semantics specified by the classic API. | Host channel lifecycle is owned by its serial driver. | Snapshot clone drops host `File` and pending read but preserves `output_open` and path. Clone can appear open without backend; reads lack host file and writes fall back to in-memory capture. Gap. | No matching Device Manager snapshot lifecycle. |
+| Host bridge / scheduling | Not a Device Manager contract. | Unix serial backend polls/serves host device through its own channel machinery. | 68K and PPC use shared state but separate routing/polling paths; equivalence requires guest-visible tests on each path. | `core/src/emulator/mod.rs` pumps both channels each tick batch: drain SCC TX to `write_from_scc`, poll bridge, inject `read_to_scc` bytes through `push_rx`. `core/src/mac/serial_bridge.rs` provides nonblocking PTY/TCP. |
+
+### Requirement status
+
+- **Broadly aligned:** configured output open, input-open no-op, shared A/B channel, and host path wiring into 68K/PPC state.
+- **Not conformant / incomplete:** control side effects, host read-error reporting, classic read/write error values, non-lossy async request tracking, pending-write/full-duplex behavior, write-pending status, extended version status, and detached snapshot lifecycle.
+- **Resolved:** the low-level PBStatus `csParam` payload is eight bytes. Apple System 7.1's public SerStatus wrapper copies its first six bytes verbatim into the six-byte `SerStaRec`; BasiliskII's `sta*` offsets 0–5 use the same field order. The PPC compatibility wrapper is covered by pending-read and guard-byte assertions.
+- **Not established:** same guest-visible behavior across 68K and PPC. Existing runner serial tests establish configured-path setup and missing-path open failure, not full controls/async/status parity.
+- **No Snow Device Manager parity claim:** Snow is an independent SCC hardware/bridge implementation. Its byte transport path is a comparison reference; its SCC register, interrupt, tick-pump, and no-client discard semantics are not Device Manager semantics.
+
+### Code-quality assessment
+
+The implementation has a useful shared per-port state and preserves the no-backend synthetic compatibility path. The Unix backend is opt-in, and the 68K/PPC paths converge on shared channel state rather than maintaining independent physical channels.
+
+The main correctness risks are localized and observable: replacing a pending read loses the prior request, writes have no pending state, host read errors are indistinguishable from no data, control success can be a stored-state-only success, and snapshots can retain an open flag after discarding the backend. Separate 68K/PPC dispatch and polling paths also create a regression risk unless both are covered at the guest boundary. Current serial tests are too narrow to establish the larger contract; they do not independently validate control effects, error mapping, pending-write behavior, status layout, or snapshot lifecycle.
+
+### Prioritized corrective and differential-test plan
+
+1. **Preserve distinct status buffer sizes without changing field order.** PBStatus writes eight bytes; public SerStatus returns the first six verbatim. Keep guard-byte assertions on both paths and include `0x8000`.
+2. **Correct I/O error semantics and preserve host read errors.** Distinguish “no bytes available” from an actual host failure; assert exact guest `ioResult`, D0, and `ioActCount` for read and write failures.
+3. **Preserve Device Manager FIFO request dispatch.** Do not reject a second same-direction request or overwrite the first; queue reads FIFO and test exactly-once completion, KillIO, close, and delayed completion.
+4. **Fix detached snapshot lifecycle.** Confirm clone semantics at call sites. Default safe behavior: preserve configured path but clear `output_open` when the backend `File` is dropped, unless the snapshot is explicitly defined to reopen the device.
+5. **Apply supported control effects or return a truthful documented result.** Implement BasiliskII-supported host effects for configured devices; test guest results and channel usability without asserting POSIX termios bit layouts or physical modem-line state.
+6. **Run black-box coverage through both CPU paths.** Reuse guest-visible contract cases for 68K and PPC, especially open state, errors, async completion/cancellation, and status.
+7. **Use Snow only for a transport-level PTY comparison.** A PTY fixture can compare bidirectional byte delivery and buffering with each system’s own guest-facing boundary. Snow’s SCC interrupts are not an oracle for PB completion/status. Validate readiness with bounded `poll(POLLIN)` before asserting incoming PTY bytes; do not use arbitrary sleeps or accept zero counts.
+
+### Evidence and limits
+
+Apple references were obtained through the `macos7-corpus` MCP tools, not direct database access. Source inspection covered Systemless `trap/serial.rs`, 68K `trap/resource.rs` and `trap/memory.rs`, PPC dispatch/callback paths, existing serial tests, BasiliskII `serial.cpp` and `Unix/serial_unix.cpp`, and Snow `core/src/mac/scc.rs`, `core/src/mac/serial_bridge.rs`, and `core/src/emulator/mod.rs`.
+
+The audit did not run a new differential fixture, so PTY cross-system behavior remains a proposed test protocol, not a measured result.
 ## Goal
 
 Implement the classic Macintosh **Device Manager Serial Driver** surface for

@@ -14,11 +14,27 @@ impl PpcLoadedApp {
     pub(crate) fn serial_poll_host_input(&mut self) -> usize {
         let mut total = 0;
         for port in 0..2 {
-            let bytes = self
+            match self
                 .process_file_system
                 .serial_driver
-                .with_mut(|driver| driver.read_host_input(port, 256));
-            total += self.serial_receive_input(port, &bytes);
+                .with_mut(|driver| driver.read_host_input(port, 256))
+            {
+                Ok(bytes) => total += self.serial_receive_input(port, &bytes),
+                Err(_error) => {
+                    let pending = self
+                        .process_file_system
+                        .serial_driver
+                        .with_mut(|driver| driver.take_pending_read_error(port));
+                    if let Some((parameter_block, completion, error)) = pending {
+                        let _ = self.memory.write_u32_be(parameter_block + 40, 0);
+                        let _ = self
+                            .memory
+                            .write_u16_be(parameter_block + 16, error as u16);
+                        self.pending_file_completions
+                            .push_back((parameter_block, completion));
+                    }
+                }
+            }
         }
         total
     }

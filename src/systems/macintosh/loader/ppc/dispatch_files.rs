@@ -49,25 +49,37 @@ fn ppc_serial_pb_read(
     } else {
         let buffer = memory.read_u32_be(pb + 32).unwrap_or(0);
         let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
-        let bytes = serial_driver.with_mut(|driver| driver.take_input(reference.port, request));
-        if bytes.is_empty() {
-            let completion_addr = memory.read_u32_be(pb + 12).unwrap_or(0);
-            if completion_addr == 0 || request == 0 {
-                -58
-            } else {
-                serial_driver.with_mut(|driver| {
-                    driver.queue_read(reference.port, pb, buffer, request, completion_addr);
-                });
-                pending = true;
-                let _ = memory.write_u32_be(pb + 40, 0);
-                0
-            }
-        } else {
-            for (index, byte) in bytes.iter().enumerate() {
-                let _ = memory.write_u8(buffer + index as u32, *byte);
-            }
-            let _ = memory.write_u32_be(pb + 40, bytes.len() as u32);
+        if request == 0 {
+            let _ = memory.write_u32_be(pb + 40, 0);
             0
+        } else {
+            match serial_driver.with_mut(|driver| driver.take_input(reference.port, request)) {
+                Err(err) => {
+                    let _ = memory.write_u32_be(pb + 40, 0);
+                    err
+                }
+                Ok(bytes) if bytes.is_empty() => {
+                    let completion_addr = memory.read_u32_be(pb + 12).unwrap_or(0);
+                    if completion_addr == 0 {
+                        let _ = memory.write_u32_be(pb + 40, 0);
+                        -19
+                    } else {
+                        serial_driver.with_mut(|driver| {
+                            driver.queue_read(reference.port, pb, buffer, request, completion_addr);
+                        });
+                        pending = true;
+                        let _ = memory.write_u32_be(pb + 40, 0);
+                        0
+                    }
+                }
+                Ok(bytes) => {
+                    for (index, byte) in bytes.iter().enumerate() {
+                        let _ = memory.write_u8(buffer + index as u32, *byte);
+                    }
+                    let _ = memory.write_u32_be(pb + 40, bytes.len() as u32);
+                    0
+                }
+            }
         }
     };
     let _ = memory.write_u16_be(pb + 16, if pending { 1 } else { result as u16 });
@@ -99,9 +111,9 @@ fn ppc_serial_pb_write(
                 let _ = memory.write_u32_be(pb + 40, written as u32);
                 0
             }
-            Err(err) => {
+            Err(_err) => {
                 let _ = memory.write_u32_be(pb + 40, 0);
-                err
+                -20
             }
         }
     };

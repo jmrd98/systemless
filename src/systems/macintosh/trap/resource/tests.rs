@@ -14956,7 +14956,7 @@ fn serial_test_status(
     cs_param: [u8; 12],
 ) -> i16 {
     let pb = SERIAL_TEST_PB;
-    bus.fill_bytes(pb, 64, 0);
+    bus.fill_bytes(pb, 40, 0);
     cpu.write_reg(Register::A0, pb);
     bus.write_word(pb + 16, 0x7FFF);
     bus.write_word(pb + 24, refnum as u16);
@@ -14991,6 +14991,25 @@ fn serial_input_read_before_output_open_returns_not_open_err() {
 
     assert_eq!(cpu.read_reg(Register::D0) as i32, SERIAL_NOT_OPEN_ERR as i32);
     assert_eq!(bus.read_word(pb + 16) as i16, SERIAL_NOT_OPEN_ERR);
+    assert_eq!(bus.read_long(pb + 40), 0);
+}
+
+#[test]
+fn serial_empty_synchronous_read_returns_read_err() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let pb = SERIAL_TEST_PB;
+    let buffer = bus.alloc(1);
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, 1);
+
+    call(&mut disp, false, 0x02, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(cpu.read_reg(Register::D0) as i32, -19);
+    assert_eq!(bus.read_word(pb + 16) as i16, -19);
     assert_eq!(bus.read_long(pb + 40), 0);
 }
 
@@ -15112,9 +15131,10 @@ fn serial_getbuf_status_reports_input_count() {
 }
 
 #[test]
-fn serial_status_cscode8_fills_serstarec() {
+fn serial_status_cscode8_writes_basiliskii_eight_byte_payload_and_preserves_guards() {
     let (mut disp, mut cpu, mut bus) = setup();
     let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    bus.write_bytes(SERIAL_TEST_PB + 40, &[0xCC; 24]);
 
     assert_eq!(
         serial_test_status(&mut disp, &mut cpu, &mut bus, input, 8, [0xAA; 12]),
@@ -15123,13 +15143,40 @@ fn serial_status_cscode8_fills_serstarec() {
     assert_eq!(
         &bus.read_bytes(SERIAL_TEST_CS_PARAM, 8),
         &[0u8; 8],
-        "SerStatus must overwrite the prefilled SerStaRec bytes"
+        "PBStatus csCode 8 returns BasiliskII's eight-byte driver payload"
     );
+    assert_eq!(
+        &bus.read_bytes(SERIAL_TEST_CS_PARAM + 8, 4),
+        &[0xAA; 4],
+        "PBStatus must preserve the rest of the twelve-byte csParam field"
+    );
+    assert_eq!(
+        &bus.read_bytes(SERIAL_TEST_PB + 40, 24),
+        &[0xCC; 24],
+        "PBStatus must preserve bytes outside csParam"
+    );
+}
+
+#[test]
+fn serial_status_extended_version_matches_basiliskii_and_preserves_reserved_bytes() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 0x8000, [0xAA; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_byte(SERIAL_TEST_CS_PARAM), 9);
+    assert_eq!(&bus.read_bytes(SERIAL_TEST_CS_PARAM + 1, 3), &[0xAA; 3]);
+    assert_eq!(bus.read_word(SERIAL_TEST_CS_PARAM + 4), 0x1997);
+    assert_eq!(bus.read_word(SERIAL_TEST_CS_PARAM + 6), 0x0616);
+    assert_eq!(&bus.read_bytes(SERIAL_TEST_CS_PARAM + 8, 4), &[0xAA; 4]);
 }
 
 #[test]
 fn serial_status_version9_fills_version_byte() {
     let (mut disp, mut cpu, mut bus) = setup();
+
     let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
 
     assert_eq!(
@@ -15137,8 +15184,7 @@ fn serial_status_version9_fills_version_byte() {
         SERIAL_NO_ERR
     );
     let version = bus.read_byte(SERIAL_TEST_CS_PARAM);
-    assert_ne!(version, 0xAA, "Status 9 must write a version byte");
-    assert_ne!(version, 0, "Status 9 version byte should be defined");
+    assert_eq!(version, 9, "Status 9 must report the BasiliskII version");
 }
 
 #[test]
@@ -15496,6 +15542,44 @@ fn unix_serial_pty_async_read_completes_on_poll() {
         })
     );
     assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn unix_serial_pty_closed_peer_returns_classic_read_and_write_errors() {
+    let (master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let buffer = bus.alloc(1);
+    let pb = SERIAL_TEST_PB;
+    let completion_addr = 0x360000u32;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, completion_addr);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, 1);
+    call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
+    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+
+    drop(master);
+    disp.serial_poll_host_input(&mut bus);
+    assert_eq!(bus.read_long(pb + 40), 0);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: pb,
+            completion_addr,
+            result: -19,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"x"),
+        (-20, 0)
+    );
 }
 
 #[test]
