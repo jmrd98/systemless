@@ -115,6 +115,39 @@ fn open_driver_uses_configured_serial_channel() {
 }
 
 #[test]
+fn close_driver_releases_serial_refnum() {
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"OpenDriver")).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.enable_for_test());
+    let region = PPC_DATA_BASE + 0x1800;
+    loaded.memory.add_region(region, vec![0; 0x100]);
+    let name = region;
+    let refnum_out = region + 0x40;
+    write_ppc_pstring(&mut loaded.memory, name, b".AOut");
+    loaded.cpu.gpr[3] = name;
+    loaded.cpu.gpr[4] = refnum_out;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    let refnum = loaded.memory.read_u16_be(refnum_out).unwrap();
+
+    loaded.cpu.gpr[3] = refnum as u32;
+    run_test_import(
+        &mut loaded,
+        PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::CloseDriver),
+    );
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+
+    loaded.cpu.gpr[3] = refnum as u32;
+    run_test_import(
+        &mut loaded,
+        PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::CloseDriver),
+    );
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(-28));
+}
+
+#[test]
 fn pbcontrol_and_pbstatus_use_configured_serial_channel() {
     let pef = synthetic_pef_with_import(b"OpenDriver");
     let mut loaded = load_pef_application(&pef).unwrap();
