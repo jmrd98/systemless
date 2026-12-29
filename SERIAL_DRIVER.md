@@ -2,6 +2,31 @@
 
 Status: working design note for branch `feature/serial-driver` (fork `origin`).
 
+## Verified implementation checkpoint (2026-12-28)
+
+- `FixtureRunnerConfig` exposes `serial_port_a` and `serial_port_b`; runner
+  construction applies those paths to the shared serial dispatcher.
+- The production Unix backend is opt-in through Cargo feature `serial-unix`.
+  `libc` is an optional Unix normal dependency and a Unix-only dev dependency
+  for existing test/benchmark code.
+- The shared channel is used by the 68K and PPC Device Manager paths. The PPC
+  runner polls configured host devices after a guest slice and schedules a
+  pending read completion before the next callback pass.
+- `--serial-a` / `--serial-b` CLI flags and their propagation through desktop
+  and headless launch configuration are not implemented yet.
+- CI's library test step enables `serial-unix`, so PTY adapter coverage runs.
+- Verified on the Linux development host:
+  - `cargo build --release` — passed.
+  - `cargo check --no-default-features` — passed.
+  - `cargo test --lib --features test-support,serial-unix` — 9,300 passed,
+    10 ignored.
+  - `cargo test --bin systemless --features test-support -- --test-threads=1`
+    — 205 passed, 5 ignored.
+  - `cargo package --locked` — passed.
+- `cargo fmt --all -- --check` still reports broad formatting drift in the
+  repository; no unrelated mass-formatting was applied.
+
+
 ## Goal
 
 Implement the classic Macintosh **Device Manager Serial Driver** surface for
@@ -164,7 +189,7 @@ Invalid/unsupported combinations return `paramErr`.
   capacity or overrun behavior. `SerGetBuf` only needs to report available
   input count.
 
-## Test contract to write first
+## Required guest-side test contract
 
 Use a deterministic in-memory peer for unit tests; keep guest memory and
 parameter blocks owned by Systemless. Optionally add a Unix PTY integration
@@ -235,10 +260,10 @@ Required tests:
 
 ## Implementation notes
 
-- Add runtime configuration fields for port A and port B host paths, exposed
-  through the CLI (e.g. `--serial-a PATH`, `--serial-b PATH`) and through
-  `FixtureRunnerConfig` / runner APIs so headless, play, and GUI paths all
-  receive the same setting.
+- Add CLI options for port A and port B host paths (e.g. `--serial-a PATH`,
+  `--serial-b PATH`) and propagate them through desktop/headless launch
+  configuration. `FixtureRunnerConfig::serial_port_a` and
+  `serial_port_b` already provide the library API.
 - Keep the synthetic path when no path is configured; do not make
   `/dev/ttyS0` an implicit default.
 - The host adapter opens the configured device path directly; use raw termios
