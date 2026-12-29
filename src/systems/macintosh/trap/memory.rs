@@ -2649,6 +2649,21 @@ impl super::TrapDispatcher {
                     cpu.write_reg(Register::D0, result as i32 as u32);
                     return Some(Ok(()));
                 }
+                if pb != 0 {
+                    let io_ref_num = bus.read_word(pb + 24);
+                    if let Some(reference) = self.serial_driver.ref_info(io_ref_num) {
+                        let mut cs_param = [0u8; 12];
+                        cs_param.copy_from_slice(&bus.read_bytes(pb + 28, 12));
+                        let result = self.serial_driver.control(
+                            reference,
+                            bus.read_word(pb + 26),
+                            cs_param,
+                        );
+                        bus.write_word(pb + 16, result as u16);
+                        cpu.write_reg(Register::D0, result as i32 as u32);
+                        return Some(Ok(()));
+                    }
+                }
                 // PBHGetVInfo advertises driver 0 and positive drive numbers
                 // equal to abs(vRefNum) for our virtual volumes. Route disk
                 // selectors before the video controls sharing that driver ref.

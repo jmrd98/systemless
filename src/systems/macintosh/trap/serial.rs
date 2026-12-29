@@ -7,6 +7,11 @@
 
 use std::collections::HashMap;
 
+const NO_ERR: i16 = 0;
+const CONTROL_ERR: i16 = -17;
+const NOT_OPEN_ERR: i16 = -28;
+const PARAM_ERR: i16 = -50;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SerialSide {
     Input,
@@ -29,6 +34,7 @@ pub(crate) struct SerialDriverState {
 struct SerialPortState {
     configured: bool,
     output_open: bool,
+    config_word: u16,
 }
 
 impl SerialDriverState {
@@ -65,6 +71,39 @@ impl SerialDriverState {
 
     pub(crate) fn output_open(&self, port: usize) -> bool {
         self.ports[port].output_open
+    }
+
+    pub(crate) fn control(
+        &mut self,
+        reference: SerialRef,
+        cs_code: u16,
+        cs_param: [u8; 12],
+    ) -> i16 {
+        if !self.ports[reference.port].output_open {
+            return NOT_OPEN_ERR;
+        }
+        match cs_code {
+            8 => {
+                let config = u16::from_be_bytes([cs_param[0], cs_param[1]]);
+                if !Self::valid_config(config) {
+                    return PARAM_ERR;
+                }
+                self.ports[reference.port].config_word = config;
+                NO_ERR
+            }
+            _ => CONTROL_ERR,
+        }
+    }
+
+    fn valid_config(config: u16) -> bool {
+        let stop_ok = matches!(config & 0xc000, 0x4000 | 0xc000);
+        let parity_ok = matches!(config & 0x3000, 0x0000 | 0x1000 | 0x3000);
+        let data_ok = matches!(config & 0x0c00, 0x0000 | 0x0800 | 0x0400 | 0x0c00);
+        let baud_ok = matches!(
+            config & 0x03ff,
+            763 | 380 | 189 | 94 | 62 | 46 | 22 | 10 | 4 | 1 | 0
+        );
+        stop_ok && parity_ok && data_ok && baud_ok
     }
 
     /// A serial input ref whose shared output side has not been opened.
