@@ -14873,3 +14873,317 @@ fn deleted_forks_stay_absent_across_process_handoffs() {
         }
     }
 }
+// ================================================================
+// Classic Device Manager Serial Driver API contract tests
+// ================================================================
+// Scope: SERIAL_DRIVER.md. These tests define the guest-visible classic
+// Device Manager serial surface; they intentionally exercise behavior not yet
+// implemented on this branch.
+
+const SERIAL_TEST_PB: u32 = 0x300000u32;
+const SERIAL_TEST_CS_PARAM: u32 = SERIAL_TEST_PB + 28;
+
+const SERIAL_NO_ERR: i16 = 0;
+const SERIAL_CONTROL_ERR: i16 = -17;
+const SERIAL_STATUS_ERR: i16 = -18;
+const SERIAL_NOT_OPEN_ERR: i16 = -28;
+const SERIAL_PARAM_ERR: i16 = -50;
+const SERIAL_IN_PROGRESS: u16 = 1;
+
+fn open_serial_test_driver(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    name: &[u8],
+) -> i16 {
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    setup_param_block(bus, cpu, pb, name);
+    call(disp, false, 0x00, cpu, bus).unwrap();
+    assert_eq!(
+        cpu.read_reg(Register::D0) as i32,
+        SERIAL_NO_ERR as i32,
+        "PBOpen({}) should succeed",
+        String::from_utf8_lossy(name)
+    );
+    let refnum = bus.read_word(pb + 24) as i16;
+    assert!(refnum > 0, "PBOpen({}) should return a positive refnum", String::from_utf8_lossy(name));
+    refnum
+}
+
+fn open_serial_test_pair(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+) -> (i16, i16) {
+    let output = open_serial_test_driver(disp, cpu, bus, b".AOut");
+    let input = open_serial_test_driver(disp, cpu, bus, b".AIn");
+    (output, input)
+}
+
+fn serial_test_control(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    refnum: i16,
+    cs_code: u16,
+    cs_param: [u8; 12],
+) -> i16 {
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 16, 0x7FFF);
+    bus.write_word(pb + 24, refnum as u16);
+    bus.write_word(pb + 26, cs_code);
+    bus.write_bytes(pb + 28, &cs_param);
+    cpu.write_reg(Register::D0, 0x7FFF_FFFF);
+    let handled = disp.dispatch_memory(false, 0x04, cpu, bus);
+    assert!(handled.is_some(), "PBControl should be handled");
+    handled.unwrap().unwrap();
+    let d0 = cpu.read_reg(Register::D0) as i32 as i16;
+    let io_result = bus.read_word(pb + 16) as i16;
+    assert_eq!(d0, io_result, "PBControl csCode {cs_code} must mirror D0 and ioResult");
+    d0
+}
+
+fn serial_test_status(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    refnum: i16,
+    cs_code: u16,
+    cs_param: [u8; 12],
+) -> i16 {
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 16, 0x7FFF);
+    bus.write_word(pb + 24, refnum as u16);
+    bus.write_word(pb + 26, cs_code);
+    bus.write_bytes(pb + 28, &cs_param);
+    cpu.write_reg(Register::D0, 0x7FFF_FFFF);
+    let handled = disp.dispatch_memory(false, 0x05, cpu, bus);
+    assert!(handled.is_some(), "PBStatus should be handled");
+    handled.unwrap().unwrap();
+    let d0 = cpu.read_reg(Register::D0) as i32 as i16;
+    let io_result = bus.read_word(pb + 16) as i16;
+    assert_eq!(d0, io_result, "PBStatus csCode {cs_code} must mirror D0 and ioResult");
+    d0
+}
+
+#[test]
+fn serial_input_read_before_output_open_returns_not_open_err() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let input = open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AIn");
+
+    let pb = SERIAL_TEST_PB;
+    let read_buf = bus.alloc(8);
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, read_buf);
+    bus.write_long(pb + 36, 1);
+    bus.write_word(pb + 16, 0x7FFF);
+    bus.write_word(pb + 40, 0x7777);
+
+    call(&mut disp, false, 0x02, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(cpu.read_reg(Register::D0) as i32, SERIAL_NOT_OPEN_ERR as i32);
+    assert_eq!(bus.read_word(pb + 16) as i16, SERIAL_NOT_OPEN_ERR);
+    assert_eq!(bus.read_long(pb + 40), 0);
+}
+
+#[test]
+fn serial_ser_reset_control_accepts_documented_config_word() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let mut param = [0u8; 12];
+    param[0..2].copy_from_slice(&0xCC0Au16.to_be_bytes()); // baud9600 + data8 + noParity + stop20
+
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 8, param),
+        SERIAL_NO_ERR
+    );
+}
+
+#[test]
+fn serial_invalid_reset_config_returns_param_err() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let mut param = [0u8; 12];
+    param[0..2].copy_from_slice(&0x8C0Au16.to_be_bytes()); // stop15 is not supported by BasiliskII
+
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 8, param),
+        SERIAL_PARAM_ERR
+    );
+}
+
+#[test]
+fn serial_set_buffer_control_accepts_pointer_and_lengths() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let buffer = bus.alloc(64);
+    let mut param = [0u8; 12];
+    param[0..4].copy_from_slice(&buffer.to_be_bytes());
+    param[4..6].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 9, param),
+        SERIAL_NO_ERR
+    );
+}
+
+#[test]
+fn serial_hshake_and_line_controls_return_noerr() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    for code in [10u16, 11, 12, 14, 16, 17, 18, 19, 20, 27, 28, 30, 31] {
+        assert_eq!(
+            serial_test_control(&mut disp, &mut cpu, &mut bus, output, code, [0u8; 12]),
+            SERIAL_NO_ERR,
+            "PBControl serial csCode {code}"
+        );
+    }
+}
+
+#[test]
+fn serial_extended_and_unknown_controls_follow_basiliskii() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    for code in [115u16, 230, 0x4A46, 0x6A66] {
+        assert_eq!(
+            serial_test_control(&mut disp, &mut cpu, &mut bus, output, code, [0u8; 12]),
+            SERIAL_NO_ERR,
+            "supported serial csCode {code:#x}"
+        );
+    }
+    for code in [15u16, 21, 22, 23, 24, 25, 26, 29, 0x1234] {
+        assert_eq!(
+            serial_test_control(&mut disp, &mut cpu, &mut bus, output, code, [0u8; 12]),
+            SERIAL_CONTROL_ERR,
+            "unsupported serial csCode {code:#x}"
+        );
+    }
+}
+
+#[test]
+fn serial_video_control_codes_on_serial_ref_return_control_err() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    for code in [2u16, 3, 4] {
+        assert_eq!(
+            serial_test_control(&mut disp, &mut cpu, &mut bus, output, code, [0u8; 12]),
+            SERIAL_CONTROL_ERR,
+            "PBControl serial csCode {code} must not enter the display path"
+        );
+    }
+}
+
+#[test]
+fn serial_baud_rate_control_returns_supported_rate() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let mut param = [0u8; 12];
+    param[0..2].copy_from_slice(&19200u16.to_be_bytes());
+
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 13, param),
+        SERIAL_NO_ERR
+    );
+    let returned = bus.read_word(SERIAL_TEST_CS_PARAM);
+    assert!(
+        [150u16, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600].contains(&returned),
+        "csCode 13 should write the actual supported baud rate; got {returned}"
+    );
+}
+
+#[test]
+fn serial_getbuf_status_reports_input_count() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 2, [0xAA; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_long(SERIAL_TEST_CS_PARAM), 0);
+    assert_eq!(&bus.read_bytes(SERIAL_TEST_CS_PARAM + 4, 8), &[0xAA; 8]);
+}
+
+#[test]
+fn serial_status_cscode8_fills_serstarec() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 8, [0xAA; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(
+        &bus.read_bytes(SERIAL_TEST_CS_PARAM, 8),
+        &[0u8; 8],
+        "SerStatus must overwrite the prefilled SerStaRec bytes"
+    );
+}
+
+#[test]
+fn serial_status_version9_fills_version_byte() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 9, [0xAA; 12]),
+        SERIAL_NO_ERR
+    );
+    let version = bus.read_byte(SERIAL_TEST_CS_PARAM);
+    assert_ne!(version, 0xAA, "Status 9 must write a version byte");
+    assert_ne!(version, 0, "Status 9 version byte should be defined");
+}
+
+#[test]
+fn serial_unsupported_status_codes_return_status_err() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    for code in [256u16, 0x1234] {
+        assert_eq!(
+            serial_test_status(&mut disp, &mut cpu, &mut bus, input, code, [0u8; 12]),
+            SERIAL_STATUS_ERR,
+            "PBStatus serial csCode {code:#x}"
+        );
+    }
+}
+
+#[test]
+fn serial_async_read_does_not_complete_before_peer_data() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let pb = 0x350000u32;
+    let read_buf = bus.alloc(8);
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, 0x360000);
+    bus.write_word(pb + 16, 0x7777);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, read_buf);
+    bus.write_long(pb + 36, 4);
+
+    call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(cpu.read_reg(Register::D0), 0, "async read queues noErr");
+    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+    assert!(
+        disp.pending_file_completions.is_empty(),
+        "a pending serial read must not complete before peer data arrives"
+    );
+}
+
+#[test]
+fn serial_killio_control_returns_noerr() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 1, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+}
