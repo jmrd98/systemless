@@ -35,6 +35,7 @@ pub(crate) mod picture_callbacks;
 mod quickdraw;
 mod resource;
 mod sane;
+pub(crate) mod serial;
 mod shapes;
 pub(crate) mod smc;
 mod sound;

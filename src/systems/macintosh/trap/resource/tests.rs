@@ -14896,6 +14896,7 @@ fn open_serial_test_driver(
     bus: &mut crate::memory::MacMemoryBus,
     name: &[u8],
 ) -> i16 {
+    disp.enable_serial_test_ports();
     let pb = SERIAL_TEST_PB;
     bus.fill_bytes(pb, 64, 0);
     setup_param_block(bus, cpu, pb, name);

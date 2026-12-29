@@ -4177,15 +4177,27 @@ impl super::TrapDispatcher {
                     cpu.write_reg(Register::D0, 0);
                     eprintln!("[TRAP] PBOpen -> refnum={} vfs=\"{}\"", refnum, vfs_name);
                 } else if Self::is_available_synthetic_driver_name(&filename) {
-                    let refnum = self.allocate_process_file_refnum();
-                    self.synthetic_drivers.insert(refnum, filename.clone());
-                    bus.write_word(pb + 24, refnum);
-                    bus.write_word(pb + 16, 0);
-                    cpu.write_reg(Register::D0, 0);
-                    eprintln!(
-                        "[TRAP] PBOpen -> synthetic driver refnum={} name=\"{}\"",
-                        refnum, filename
-                    );
+                    if let Some((port, side)) = self.serial_driver.configured_name(&filename) {
+                        let refnum = self.allocate_process_file_refnum();
+                        self.serial_driver.open_ref(refnum, port, side);
+                        bus.write_word(pb + 24, refnum);
+                        bus.write_word(pb + 16, 0);
+                        cpu.write_reg(Register::D0, 0);
+                        eprintln!(
+                            "[TRAP] PBOpen -> serial driver refnum={} name=\"{}\"",
+                            refnum, filename
+                        );
+                    } else {
+                        let refnum = self.allocate_process_file_refnum();
+                        self.synthetic_drivers.insert(refnum, filename.clone());
+                        bus.write_word(pb + 24, refnum);
+                        bus.write_word(pb + 16, 0);
+                        cpu.write_reg(Register::D0, 0);
+                        eprintln!(
+                            "[TRAP] PBOpen -> synthetic driver refnum={} name=\"{}\"",
+                            refnum, filename
+                        );
+                    }
                 } else if Self::is_unavailable_appletalk_driver_name(&filename) {
                     // A missing Device Manager driver reports dInstErr, not
                     // the File Manager's fnfErr (Inside Macintosh Volume II,
@@ -4301,6 +4313,12 @@ impl super::TrapDispatcher {
                         bus.write_long(pb + 40, 0);
                         cpu.write_reg(Register::D0, (-43i32) as u32);
                     }
+                } else if self.serial_driver.unopened_input_ref(ref_num) {
+                    self.recent_file_read = None;
+                    bus.write_word(pb + 16, (-28i16) as u16); // notOpenErr
+                    bus.write_long(pb + 40, 0);
+                    cpu.write_reg(Register::D0, (-28i32) as u32);
+                    return Some(Ok(()));
                 } else if self.synthetic_drivers.contains_key(&ref_num) {
                     self.recent_file_read = None;
                     bus.write_word(pb + 16, 0);

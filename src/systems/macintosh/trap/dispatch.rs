@@ -1919,6 +1919,8 @@ pub struct TrapDispatcher {
     pub(crate) open_files: SharedProcessOpenFiles,
     /// Synthetic Device Manager drivers opened by name via PBOpen/OpenDriver.
     pub(crate) synthetic_drivers: HashMap<u16, String>,
+    /// Classic Device Manager serial channels and open refs.
+    pub(crate) serial_driver: super::serial::SerialDriverState,
     /// Guest SndChannel storage used by writes to the ROM Sound Driver
     /// reference number (-4). Allocated lazily on the first StartSound write.
     pub(crate) legacy_sound_driver_channel: Option<u32>,
@@ -4336,6 +4338,11 @@ impl TrapDispatcher {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn enable_serial_test_ports(&mut self) {
+        self.serial_driver.enable_for_test();
+    }
+
     pub fn new() -> Self {
         *Self::new_inner_boxed(MigratedProcessHandles {
             ticks: SharedProcessTickState::default(),
@@ -4487,6 +4494,7 @@ impl TrapDispatcher {
             working_directories,
             open_files,
             synthetic_drivers: HashMap::default(),
+            serial_driver: super::serial::SerialDriverState::default(),
             legacy_sound_driver_channel: None,
             disk_driver_icon: None,
             write_refnums,
