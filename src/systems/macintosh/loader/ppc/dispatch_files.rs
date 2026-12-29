@@ -42,6 +42,7 @@ fn ppc_serial_pb_read(
     reference: crate::trap::serial::SerialRef,
 ) -> i16 {
     let opened = serial_driver.with_ref(|driver| driver.output_open(reference.port));
+    let mut pending = false;
     let result = if !opened {
         -28
     } else {
@@ -49,7 +50,17 @@ fn ppc_serial_pb_read(
         let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
         let bytes = serial_driver.with_mut(|driver| driver.take_input(reference.port, request));
         if bytes.is_empty() {
-            -58
+            let completion_addr = memory.read_u32_be(pb + 12).unwrap_or(0);
+            if completion_addr == 0 || request == 0 {
+                -58
+            } else {
+                serial_driver.with_mut(|driver| {
+                    driver.queue_read(reference.port, pb, buffer, request, completion_addr);
+                });
+                pending = true;
+                let _ = memory.write_u32_be(pb + 40, 0);
+                0
+            }
         } else {
             for (index, byte) in bytes.iter().enumerate() {
                 let _ = memory.write_u8(buffer + index as u32, *byte);
@@ -58,8 +69,10 @@ fn ppc_serial_pb_read(
             0
         }
     };
-    let _ = memory.write_u16_be(pb + 16, result as u16);
-    let _ = memory.write_u32_be(pb + 12, 0);
+    let _ = memory.write_u16_be(pb + 16, if pending { 1 } else { result as u16 });
+    if !pending {
+        let _ = memory.write_u32_be(pb + 12, 0);
+    }
     result
 }
 
