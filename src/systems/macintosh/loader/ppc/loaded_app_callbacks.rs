@@ -11,6 +11,18 @@ use super::*;
 const PPC_TIMER_MAX_FIRINGS_PER_TICK: u32 = 64;
 
 impl PpcLoadedApp {
+    pub(crate) fn serial_poll_host_input(&mut self) -> usize {
+        let mut total = 0;
+        for port in 0..2 {
+            let bytes = self
+                .process_file_system
+                .serial_driver
+                .with_mut(|driver| driver.read_host_input(port, 256));
+            total += self.serial_receive_input(port, &bytes);
+        }
+        total
+    }
+
     pub(crate) fn serial_receive_input(&mut self, port: usize, bytes: &[u8]) -> usize {
         let completed = self
             .process_file_system

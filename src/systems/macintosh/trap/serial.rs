@@ -183,8 +183,23 @@ impl SerialDriverState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn push_input(&mut self, port: usize, bytes: &[u8]) {
         self.ports[port].input.extend(bytes);
+    }
+
+    pub(crate) fn read_host_input(&mut self, port: usize, max: usize) -> Vec<u8> {
+        let Some(file) = self.ports[port].file.as_mut() else {
+            return Vec::new();
+        };
+        let mut buffer = vec![0u8; max];
+        match file.read(&mut buffer) {
+            Ok(read) => {
+                buffer.truncate(read);
+                buffer
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     pub(crate) fn take_input(&mut self, port: usize, max: usize) -> Vec<u8> {

@@ -9460,6 +9460,7 @@ impl FixtureRunner {
                     cfm,
                 )
             });
+        ppc_app.serial_poll_host_input();
         let profile_run_us = elapsed_profile_micros(profile_run_start);
         let ppc_cycles = ppc_run_result_cycles(probe.result);
         let mut thread_switcher_cycles = 0u64;

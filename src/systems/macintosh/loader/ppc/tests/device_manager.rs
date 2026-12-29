@@ -506,6 +506,87 @@ fn async_pbread_waits_for_serial_input() {
 }
 
 #[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn ppc_serial_pty_poll_completes_pending_read() {
+    use std::io::Write;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(master_fd >= 0, "posix_openpt failed");
+    assert_eq!(unsafe { libc::grantpt(master_fd) }, 0, "grantpt failed");
+    assert_eq!(unsafe { libc::unlockpt(master_fd) }, 0, "unlockpt failed");
+    let slave_name = unsafe { libc::ptsname(master_fd) };
+    assert!(!slave_name.is_null(), "ptsname failed");
+    let slave_path = std::path::PathBuf::from(
+        unsafe { std::ffi::CStr::from_ptr(slave_name) }
+            .to_str()
+            .unwrap(),
+    );
+    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PBReadAsync")).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.configure_port_path(0, slave_path.clone()));
+    let region = PPC_DATA_BASE + 0x6800;
+    loaded.memory.add_region(region, vec![0; 0x500]);
+
+    let out_name = region;
+    let out_ref = region + 0x40;
+    write_ppc_pstring(&mut loaded.memory, out_name, b".AOut");
+    loaded.cpu.gpr[3] = out_name;
+    loaded.cpu.gpr[4] = out_ref;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
+    let out_refnum = loaded.memory.read_u16_be(out_ref).unwrap();
+    assert!(out_refnum > 0);
+
+    let in_name = region + 0x80;
+    let in_ref = region + 0xc0;
+    write_ppc_pstring(&mut loaded.memory, in_name, b".AIn");
+    loaded.cpu.gpr[3] = in_name;
+    loaded.cpu.gpr[4] = in_ref;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
+    let in_refnum = loaded.memory.read_u16_be(in_ref).unwrap();
+
+    let pb = region + 0x100;
+    let read_buf = region + 0x200;
+    let completion = region + 0x300;
+    loaded.memory.write_u32_be(pb + 12, completion).unwrap();
+    loaded.memory.write_u16_be(pb + 24, in_refnum).unwrap();
+    loaded.memory.write_u32_be(pb + 32, read_buf).unwrap();
+    loaded.memory.write_u32_be(pb + 36, 4).unwrap();
+    loaded.cpu.gpr[3] = pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
+    assert!(loaded.pending_file_completions.is_empty());
+
+    let observer = std::fs::OpenOptions::new()
+        .read(true)
+        .open(slave_path)
+        .unwrap();
+    master.write_all(b"data").unwrap();
+    let mut readiness = libc::pollfd {
+        fd: observer.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut readiness, 1, 1000) }, 1);
+    assert_ne!(readiness.revents & libc::POLLIN, 0);
+
+    assert_eq!(loaded.serial_poll_host_input(), 4);
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(PPC_NO_ERR as u16));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(4));
+    assert_eq!(
+        ppc_memory_read_bytes(&mut loaded.memory, read_buf, 4),
+        Some(b"data".to_vec())
+    );
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((pb, completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+}
+#[test]
 fn serial_convenience_imports_use_configured_channel() {
     let pef = synthetic_pef_with_import(b"OpenDriver");
     let mut loaded = load_pef_application(&pef).unwrap();
