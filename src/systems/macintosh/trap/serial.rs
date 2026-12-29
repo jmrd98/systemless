@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::memory::MemoryBus;
+
 const NO_ERR: i16 = 0;
 const CONTROL_ERR: i16 = -17;
 const STATUS_ERR: i16 = -18;
@@ -173,6 +175,7 @@ impl SerialDriverState {
                 let port = &mut self.ports[reference.port];
                 let mut status = [0u8; 8];
                 status[0..2].copy_from_slice(&port.cumulative_errors.to_be_bytes());
+                status[2] = u8::from(port.pending_read.is_some());
                 port.cumulative_errors = 0;
                 cs_param[0..8].copy_from_slice(&status);
                 NO_ERR
@@ -213,5 +216,38 @@ impl SerialDriverState {
         for port in &mut self.ports {
             port.configured = true;
         }
+    }
+}
+
+impl super::dispatch::TrapDispatcher {
+    /// Feed bytes received from a serial peer into a channel and complete a
+    /// pending read if one is waiting.
+    pub(crate) fn serial_receive_input(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+        port: usize,
+        bytes: &[u8],
+    ) -> usize {
+        let state = &mut self.serial_driver.ports[port];
+        state.input.extend(bytes);
+        let Some(pending) = state.pending_read.take() else {
+            return 0;
+        };
+        let take = pending.count.min(state.input.len());
+        if take == 0 {
+            state.pending_read = Some(pending);
+            return 0;
+        }
+        let data: Vec<u8> = state.input.drain(..take).collect();
+        bus.write_bytes(pending.buffer, &data);
+        bus.write_long(pending.parameter_block + 40, data.len() as u32);
+        self.pending_file_completions.push_back(
+            crate::process_context::PendingFileCompletion {
+                parameter_block: pending.parameter_block,
+                completion_addr: pending.completion_addr,
+                result: 0,
+            },
+        );
+        data.len()
     }
 }
