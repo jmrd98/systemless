@@ -15292,3 +15292,43 @@ fn serial_killio_cancels_pending_read_once() {
     assert_eq!(disp.serial_receive_input(&mut bus, 0, b"abcd"), 0);
     assert!(disp.pending_file_completions.is_empty());
 }
+
+#[test]
+fn serial_close_tears_down_channel() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_word(pb + 16, 0x7FFF);
+    call(&mut disp, false, 0x01, &mut cpu, &mut bus).unwrap();
+    assert_eq!(cpu.read_reg(Register::D0), 0, "closing input returns noErr");
+
+    let buffer = bus.alloc(4);
+    bus.write_bytes(buffer, b"ping");
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, output as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, 4);
+    call(&mut disp, false, 0x03, &mut cpu, &mut bus).unwrap();
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(disp.serial_driver.output_bytes(0), b"ping");
+
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, output as u16);
+    call(&mut disp, false, 0x01, &mut cpu, &mut bus).unwrap();
+    assert_eq!(cpu.read_reg(Register::D0), 0, "closing output returns noErr");
+
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, output as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, 4);
+    call(&mut disp, false, 0x03, &mut cpu, &mut bus).unwrap();
+    assert_ne!(cpu.read_reg(Register::D0), 0, "write on closed serial ref fails");
+    assert!(disp.pending_file_completions.is_empty());
+}

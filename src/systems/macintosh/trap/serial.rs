@@ -131,6 +131,19 @@ impl SerialDriverState {
         self.ports[port].input.drain(..available).collect()
     }
 
+    pub(crate) fn close_ref(&mut self, refnum: u16) -> bool {
+        let Some(reference) = self.refs.remove(&refnum) else {
+            return false;
+        };
+        if reference.side == SerialSide::Output {
+            let port = &mut self.ports[reference.port];
+            port.output_open = false;
+            port.input.clear();
+            port.pending_read = None;
+        }
+        true
+    }
+
     pub(crate) fn write_output(&mut self, port: usize, bytes: &[u8]) -> usize {
         self.ports[port].output.extend_from_slice(bytes);
         bytes.len()

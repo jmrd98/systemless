@@ -4532,7 +4532,8 @@ impl super::TrapDispatcher {
                     false
                 };
                 let closed_resource_file = self.close_resource_file_refnum(bus, ref_num);
-                let err: i16 = if closed_file || closed_resource_file {
+                let closed_serial = self.serial_driver.close_ref(ref_num);
+                let err: i16 = if closed_file || closed_resource_file || closed_serial {
                     0
                 } else if self.synthetic_drivers.remove(&ref_num).is_some() {
                     0
