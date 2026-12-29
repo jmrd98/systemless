@@ -253,6 +253,13 @@ impl SerialDriverState {
         });
     }
 
+    pub(crate) fn cancel_pending_read(&mut self, port: usize) -> Option<u32> {
+        self.ports[port]
+            .pending_read
+            .take()
+            .map(|pending| pending.parameter_block)
+    }
+
     pub(crate) fn status(
         &mut self,
         reference: SerialRef,

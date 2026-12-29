@@ -243,8 +243,19 @@ fn ppc_serial_compat(
         }
         PpcSerialOperation::KillIO => {
             let mut param = [0u8; 12];
-            let result =
-                serial_driver.with_mut(|driver| driver.control(reference, 1, &mut param));
+            let (result, pending_pb) = serial_driver.with_mut(|driver| {
+                let result = driver.control(reference, 1, &mut param);
+                let pending_pb = if result == 0 {
+                    driver.cancel_pending_read(reference.port)
+                } else {
+                    None
+                };
+                (result, pending_pb)
+            });
+            if let Some(pb) = pending_pb {
+                let _ = memory.write_u16_be(pb + 16, (-27i16) as u16);
+                let _ = memory.write_u32_be(pb + 40, 0);
+            }
             PpcImportAction::Return(ppc_i16_result(result))
         }
         PpcSerialOperation::SerReset => {
