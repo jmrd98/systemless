@@ -15349,3 +15349,41 @@ fn serial_input_control_and_status_require_output_open() {
         SERIAL_NOT_OPEN_ERR
     );
 }
+
+fn serial_test_write_bytes(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    refnum: i16,
+    bytes: &[u8],
+) -> (i16, u32) {
+    let buffer = bus.alloc(bytes.len() as u32);
+    bus.write_bytes(buffer, bytes);
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, refnum as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, bytes.len() as u32);
+    call(disp, false, 0x03, cpu, bus).unwrap();
+    (cpu.read_reg(Register::D0) as i32 as i16, bus.read_long(pb + 40))
+}
+
+#[test]
+fn serial_channels_a_and_b_are_independent() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (a_out, a_in) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let b_out = open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".BOut");
+    let b_in = open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".BIn");
+
+    assert_eq!(serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, a_out, b"AAAA"), (0, 4));
+    assert_eq!(serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, b_out, b"BBBB"), (0, 4));
+    assert_eq!(disp.serial_driver.output_bytes(0), b"AAAA");
+    assert_eq!(disp.serial_driver.output_bytes(1), b"BBBB");
+
+    disp.serial_receive_input(&mut bus, 1, b"BB");
+    assert_eq!(serial_test_status(&mut disp, &mut cpu, &mut bus, b_in, 2, [0u8; 12]), 0);
+    assert_eq!(bus.read_long(SERIAL_TEST_CS_PARAM), 2);
+    assert_eq!(serial_test_status(&mut disp, &mut cpu, &mut bus, a_in, 2, [0u8; 12]), 0);
+    assert_eq!(bus.read_long(SERIAL_TEST_CS_PARAM), 0);
+}
