@@ -38,6 +38,15 @@ pub(crate) struct SerialDriverState {
     refs: HashMap<u16, SerialRef>,
 }
 
+impl Clone for SerialDriverState {
+    fn clone(&self) -> Self {
+        Self {
+            ports: [self.ports[0].snapshot_clone(), self.ports[1].snapshot_clone()],
+            refs: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct SerialPortState {
     configured: bool,
@@ -58,6 +67,23 @@ struct SerialPendingRead {
     buffer: u32,
     count: usize,
     completion_addr: u32,
+}
+
+impl SerialPortState {
+    fn snapshot_clone(&self) -> Self {
+        Self {
+            configured: self.configured,
+            device_path: self.device_path.clone(),
+            file: None,
+            output_open: self.output_open,
+            config_word: self.config_word,
+            baud_rate: self.baud_rate,
+            input: self.input.clone(),
+            output: self.output.clone(),
+            cumulative_errors: self.cumulative_errors,
+            pending_read: None,
+        }
+    }
 }
 
 impl SerialDriverState {
@@ -329,7 +355,8 @@ fn open_host_device(path: &PathBuf) -> std::io::Result<File> {
 
 impl super::dispatch::TrapDispatcher {
     pub(crate) fn configure_serial_port_path(&mut self, port: usize, path: PathBuf) {
-        self.serial_driver.configure_port_path(port, path);
+        self.serial_driver
+            .with_mut(|driver| driver.configure_port_path(port, path));
     }
 
     pub(crate) fn serial_control(
@@ -339,21 +366,24 @@ impl super::dispatch::TrapDispatcher {
         cs_code: u16,
         cs_param: &mut [u8; 12],
     ) -> i16 {
-        let result = self.serial_driver.control(reference, cs_code, cs_param);
-        if result == NO_ERR && cs_code == 1 {
-            if let Some(pending) = self.serial_driver.ports[reference.port]
-                .pending_read
-                .take()
-            {
-                bus.write_long(pending.parameter_block + 40, 0);
-                self.pending_file_completions.push_back(
-                    crate::process_context::PendingFileCompletion {
-                        parameter_block: pending.parameter_block,
-                        completion_addr: pending.completion_addr,
-                        result: ABORT_ERR,
-                    },
-                );
-            }
+        let (result, aborted) = self.serial_driver.with_mut(|driver| {
+            let result = driver.control(reference, cs_code, cs_param);
+            let aborted = if result == NO_ERR && cs_code == 1 {
+                driver.ports[reference.port].pending_read.take()
+            } else {
+                None
+            };
+            (result, aborted)
+        });
+        if let Some(pending) = aborted {
+            bus.write_long(pending.parameter_block + 40, 0);
+            self.pending_file_completions.push_back(
+                crate::process_context::PendingFileCompletion {
+                    parameter_block: pending.parameter_block,
+                    completion_addr: pending.completion_addr,
+                    result: ABORT_ERR,
+                },
+            );
         }
         result
     }
@@ -366,14 +396,17 @@ impl super::dispatch::TrapDispatcher {
     ) -> usize {
         let mut total = 0;
         for port in 0..2 {
-            let mut buffer = [0u8; 256];
-            let read = self.serial_driver.ports[port]
-                .file
-                .as_mut()
-                .and_then(|file| file.read(&mut buffer).ok())
-                .unwrap_or(0);
-            if read > 0 {
-                total += self.serial_receive_input(bus, port, &buffer[..read]);
+            let data = self.serial_driver.with_mut(|driver| {
+                let mut buffer = [0u8; 256];
+                driver.ports[port]
+                    .file
+                    .as_mut()
+                    .and_then(|file| file.read(&mut buffer).ok())
+                    .map(|read| buffer[..read].to_vec())
+                    .unwrap_or_default()
+            });
+            if !data.is_empty() {
+                total += self.serial_receive_input(bus, port, &data);
             }
         }
         total
@@ -387,17 +420,21 @@ impl super::dispatch::TrapDispatcher {
         port: usize,
         bytes: &[u8],
     ) -> usize {
-        let state = &mut self.serial_driver.ports[port];
-        state.input.extend(bytes);
-        let Some(pending) = state.pending_read.take() else {
+        let completed = self.serial_driver.with_mut(|driver| {
+            let state = &mut driver.ports[port];
+            state.input.extend(bytes);
+            let pending = state.pending_read.take()?;
+            let take = pending.count.min(state.input.len());
+            if take == 0 {
+                state.pending_read = Some(pending);
+                return None;
+            }
+            let data: Vec<u8> = state.input.drain(..take).collect();
+            Some((pending, data))
+        });
+        let Some((pending, data)) = completed else {
             return 0;
         };
-        let take = pending.count.min(state.input.len());
-        if take == 0 {
-            state.pending_read = Some(pending);
-            return 0;
-        }
-        let data: Vec<u8> = state.input.drain(..take).collect();
         bus.write_bytes(pending.buffer, &data);
         bus.write_long(pending.parameter_block + 40, data.len() as u32);
         self.pending_file_completions.push_back(

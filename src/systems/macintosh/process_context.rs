@@ -1464,6 +1464,8 @@ pub struct ProcessFileSystemState {
     /// optional completion-procedure delivery. Inside Macintosh: Files
     /// (1992), p. 2-238.
     pub(crate) pending_completions: SharedProcessValue<VecDeque<PendingFileCompletion>>,
+    /// Classic Device Manager serial channels shared by both CPU adapters.
+    pub(crate) serial_driver: SharedProcessValue<crate::trap::serial::SerialDriverState>,
     pub(crate) working_directories:
         SharedProcessValue<HashMap<i16, ProcessWorkingDirectory>>,
     pub(crate) next_working_directory_ref_num: SharedProcessValue<i16>,
@@ -1505,6 +1507,7 @@ impl Default for ProcessFileSystemState {
             files: SharedProcessOpenFiles::default(),
             writable_refnums: SharedProcessValue::default(),
             pending_completions: SharedProcessValue::default(),
+            serial_driver: SharedProcessValue::default(),
             working_directories: SharedProcessValue::default(),
             next_working_directory_ref_num: SharedProcessValue::from_value(32),
             application_working_directory_ref_num: SharedProcessValue::from_value(-1),

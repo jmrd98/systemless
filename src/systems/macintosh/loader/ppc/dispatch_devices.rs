@@ -1,6 +1,7 @@
 //! Typed Device Manager dispatch for PowerPC imports.
 
 use super::*;
+use crate::process_context::SharedProcessValue;
 
 pub(super) struct PpcDeviceDispatchContext<'a> {
     pub(super) binding: &'a PpcImportBinding,
@@ -11,6 +12,9 @@ pub(super) struct PpcDeviceDispatchContext<'a> {
     pub(super) display_gamma: &'a SharedProcessDisplayGamma,
     pub(super) toolbox_startup: &'a mut PpcToolboxStartupState,
     pub(super) sound: &'a mut PpcSoundState,
+    pub(super) serial_driver:
+        &'a SharedProcessValue<crate::trap::serial::SerialDriverState>,
+    pub(super) next_file_ref_num: &'a mut i16,
 }
 
 pub(super) fn dispatch_device_import(
@@ -25,6 +29,8 @@ pub(super) fn dispatch_device_import(
         display_gamma,
         toolbox_startup,
         sound,
+        serial_driver,
+        next_file_ref_num,
     } = context;
 
     match binding.dispatcher_target {
@@ -86,6 +92,29 @@ pub(super) fn dispatch_device_import(
                 .unwrap_or_default();
             if cpu.gpr[4] != 0 && ppc_memory_can_write_bytes(memory, cpu.gpr[4], 2) {
                 let _ = memory.write_u16_be(cpu.gpr[4], 0);
+            }
+            if let Some((port, side)) =
+                serial_driver.with_ref(|driver| driver.configured_name(&name))
+            {
+                let open_result =
+                    serial_driver.with_mut(|driver| driver.open_channel(port, side));
+                if open_result == PPC_NO_ERR {
+                    let ref_num = *next_file_ref_num;
+                    if let Some(next) = ref_num.checked_add(1) {
+                        *next_file_ref_num = next;
+                        serial_driver.with_mut(|driver| {
+                            driver.open_ref(ref_num as u16, port, side);
+                        });
+                        if cpu.gpr[4] != 0 && ppc_memory_can_write_bytes(memory, cpu.gpr[4], 2) {
+                            let _ = memory.write_u16_be(cpu.gpr[4], ref_num as u16);
+                        }
+                        return Some(PpcImportAction::Return(ppc_i16_result(PPC_NO_ERR)));
+                    }
+                }
+                if ppc_hle_trace_enabled() {
+                    eprintln!("[PPC-TRACE] OpenDriver name={name:?} -> openErr");
+                }
+                return Some(PpcImportAction::Return(ppc_i16_result(PPC_OPEN_ERR)));
             }
             if ppc_hle_trace_enabled() {
                 eprintln!("[PPC-TRACE] OpenDriver name={name:?} -> openErr");

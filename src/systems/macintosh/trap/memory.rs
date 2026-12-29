@@ -2651,7 +2651,9 @@ impl super::TrapDispatcher {
                 }
                 if pb != 0 {
                     let io_ref_num = bus.read_word(pb + 24);
-                    if let Some(reference) = self.serial_driver.ref_info(io_ref_num) {
+                    if let Some(reference) =
+                        self.serial_driver.with_ref(|driver| driver.ref_info(io_ref_num))
+                    {
                         let mut cs_param = [0u8; 12];
                         cs_param.copy_from_slice(&bus.read_bytes(pb + 28, 12));
                         let cs_code = bus.read_word(pb + 26);
@@ -2947,14 +2949,14 @@ impl super::TrapDispatcher {
                     let io_ref_num = bus.read_word(pb + 24);
                     let cs_code = bus.read_word(pb + 26);
                     let vdpg_info = bus.read_long(pb + 28);
-                    if let Some(reference) = self.serial_driver.ref_info(io_ref_num) {
+                    if let Some(reference) =
+                        self.serial_driver.with_ref(|driver| driver.ref_info(io_ref_num))
+                    {
                         let mut cs_param = [0u8; 12];
                         cs_param.copy_from_slice(&bus.read_bytes(pb + 28, 12));
-                        let result = self.serial_driver.status(
-                            reference,
-                            cs_code,
-                            &mut cs_param,
-                        );
+                        let result = self.serial_driver.with_mut(|driver| {
+                            driver.status(reference, cs_code, &mut cs_param)
+                        });
                         bus.write_bytes(pb + 28, &cs_param);
                         bus.write_word(pb + 16, result as u16);
                         cpu.write_reg(Register::D0, result as i32 as u32);

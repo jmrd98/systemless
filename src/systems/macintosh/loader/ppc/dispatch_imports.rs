@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::*;
+use crate::process_context::SharedProcessValue;
 
 pub(crate) struct PpcDispatchContext<'a> {
     pub(crate) binding: &'a PpcImportBinding,
@@ -50,6 +51,8 @@ pub(crate) struct PpcDispatchContext<'a> {
     pub(crate) callback_scheduling: &'a SharedProcessCallbackScheduling,
     pub(crate) files: &'a mut Vec<PpcFileRecord>,
     pub(crate) writable_refnums: &'a mut HashSet<u16>,
+    pub(crate) serial_driver:
+        &'a SharedProcessValue<crate::trap::serial::SerialDriverState>,
     pub(crate) vfs_files: &'a mut ProcessVfsFileRecords,
     pub(crate) vfs_metadata: crate::process_context::NativeCatalogMetadata<'a>,
     pub(crate) stdio_streams: &'a mut HashMap<u32, PpcStdioStreamRecord>,
@@ -307,6 +310,7 @@ pub(crate) fn dispatch_supported_import(
         callback_scheduling,
         files,
         writable_refnums,
+        serial_driver,
         vfs_files,
         vfs_metadata,
         stdio_streams,
@@ -1746,6 +1750,8 @@ pub(crate) fn dispatch_supported_import(
                 display_gamma,
                 toolbox_startup,
                 sound,
+                serial_driver,
+                next_file_ref_num,
             })
         }
         PpcImportDispatcherTarget::Gestalt | PpcImportDispatcherTarget::NewGestaltValue

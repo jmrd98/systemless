@@ -1920,7 +1920,7 @@ pub struct TrapDispatcher {
     /// Synthetic Device Manager drivers opened by name via PBOpen/OpenDriver.
     pub(crate) synthetic_drivers: HashMap<u16, String>,
     /// Classic Device Manager serial channels and open refs.
-    pub(crate) serial_driver: super::serial::SerialDriverState,
+    pub(crate) serial_driver: SharedProcessValue<super::serial::SerialDriverState>,
     /// Guest SndChannel storage used by writes to the ROM Sound Driver
     /// reference number (-4). Allocated lazily on the first StartSound write.
     pub(crate) legacy_sound_driver_channel: Option<u32>,
@@ -3267,6 +3267,7 @@ impl TrapDispatcher {
             target.assert_can_adopt_process_memory_manager(&standalone);
         }
         context.attach_file_system(&mut self.process_file_system);
+        self.serial_driver = self.process_file_system.serial_driver.shared_handle();
         self.open_files = self.process_file_system.files.shared_handle();
         self.write_refnums = self.process_file_system.writable_refnums.shared_handle();
         self.pending_file_completions =
@@ -4340,7 +4341,8 @@ impl TrapDispatcher {
 
     #[cfg(test)]
     pub(crate) fn enable_serial_test_ports(&mut self) {
-        self.serial_driver.enable_for_test();
+        self.serial_driver
+            .with_mut(|driver| driver.enable_for_test());
     }
 
     pub fn new() -> Self {
@@ -4392,6 +4394,7 @@ impl TrapDispatcher {
         let open_files = process_file_system.files.shared_handle();
         let write_refnums = process_file_system.writable_refnums.shared_handle();
         let pending_file_completions = process_file_system.pending_completions.shared_handle();
+        let serial_driver = process_file_system.serial_driver.shared_handle();
         let working_directories = process_file_system.working_directories.shared_handle();
         let next_working_dir_refnum = process_file_system
             .next_working_directory_ref_num
@@ -4494,7 +4497,7 @@ impl TrapDispatcher {
             working_directories,
             open_files,
             synthetic_drivers: HashMap::default(),
-            serial_driver: super::serial::SerialDriverState::default(),
+            serial_driver,
             legacy_sound_driver_channel: None,
             disk_driver_icon: None,
             write_refnums,

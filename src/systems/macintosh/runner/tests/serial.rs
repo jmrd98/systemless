@@ -8,7 +8,7 @@ fn fixture_runner_config_applies_serial_port_paths() {
         serial_port_b: Some("/nonexistent/serial-b".into()),
         ..FixtureRunnerConfig::default()
     };
-    let mut runner = FixtureRunner::new(1024 * 1024, config);
+    let runner = FixtureRunner::new(1024 * 1024, config);
 
     assert_eq!(
         runner.dispatcher.serial_driver.configured_name(".AOut"),
@@ -19,7 +19,10 @@ fn fixture_runner_config_applies_serial_port_paths() {
         Some((1, SerialSide::Output))
     );
     assert_eq!(
-        runner.dispatcher.serial_driver.open_channel(0, SerialSide::Output),
+        runner
+            .dispatcher
+            .serial_driver
+            .with_mut(|driver| driver.open_channel(0, SerialSide::Output)),
         -23
     );
 }

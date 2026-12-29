@@ -2314,6 +2314,7 @@ impl PpcLoadedApp {
                             launched_app_path,
                             files,
                             writable_refnums,
+                            serial_driver,
                             stdio_streams,
                             vfs_files,
                             deleted_vfs_file_paths,
@@ -2427,6 +2428,7 @@ impl PpcLoadedApp {
                                             callback_scheduling: &callback_scheduling,
                                             files,
                                             writable_refnums,
+                                            serial_driver: &*serial_driver,
                                             vfs_files,
                                             vfs_metadata: crate::process_context::NativeCatalogMetadata {
                                                 entries: classic_vfs_metadata,

@@ -4177,8 +4177,12 @@ impl super::TrapDispatcher {
                     cpu.write_reg(Register::D0, 0);
                     eprintln!("[TRAP] PBOpen -> refnum={} vfs=\"{}\"", refnum, vfs_name);
                 } else if Self::is_available_synthetic_driver_name(&filename) {
-                    if let Some((port, side)) = self.serial_driver.configured_name(&filename) {
-                        let open_result = self.serial_driver.open_channel(port, side);
+                    if let Some((port, side)) =
+                        self.serial_driver.with_ref(|driver| driver.configured_name(&filename))
+                    {
+                        let open_result = self
+                            .serial_driver
+                            .with_mut(|driver| driver.open_channel(port, side));
                         if open_result != 0 {
                             bus.write_word(pb + 24, 0);
                             bus.write_word(pb + 16, open_result as u16);
@@ -4189,7 +4193,8 @@ impl super::TrapDispatcher {
                             );
                         } else {
                             let refnum = self.allocate_process_file_refnum();
-                            self.serial_driver.open_ref(refnum, port, side);
+                            self.serial_driver
+                                .with_mut(|driver| driver.open_ref(refnum, port, side));
                             bus.write_word(pb + 24, refnum);
                             bus.write_word(pb + 16, 0);
                             cpu.write_reg(Register::D0, 0);
@@ -4324,15 +4329,22 @@ impl super::TrapDispatcher {
                         bus.write_long(pb + 40, 0);
                         cpu.write_reg(Register::D0, (-43i32) as u32);
                     }
-                } else if let Some(reference) = self.serial_driver.ref_info(ref_num) {
+                } else if let Some(reference) =
+                    self.serial_driver.with_ref(|driver| driver.ref_info(ref_num))
+                {
                     self.recent_file_read = None;
-                    if !self.serial_driver.output_open(reference.port) {
+                    if !self
+                        .serial_driver
+                        .with_ref(|driver| driver.output_open(reference.port))
+                    {
                         bus.write_word(pb + 16, (-28i16) as u16); // notOpenErr
                         bus.write_long(pb + 40, 0);
                         cpu.write_reg(Register::D0, (-28i32) as u32);
                         return Some(Ok(()));
                     }
-                    let bytes = self.serial_driver.take_input(reference.port, request_count);
+                    let bytes = self
+                        .serial_driver
+                        .with_mut(|driver| driver.take_input(reference.port, request_count));
                     if !bytes.is_empty() {
                         bus.write_bytes(buffer, &bytes);
                         if async_call {
@@ -4354,13 +4366,15 @@ impl super::TrapDispatcher {
                         return Some(Ok(()));
                     }
                     if async_call {
-                        self.serial_driver.queue_read(
-                            reference.port,
-                            pb,
-                            buffer,
-                            request_count,
-                            completion_addr,
-                        );
+                        self.serial_driver.with_mut(|driver| {
+                            driver.queue_read(
+                                reference.port,
+                                pb,
+                                buffer,
+                                request_count,
+                                completion_addr,
+                            );
+                        });
                         bus.write_word(pb + 16, 1);
                         cpu.write_reg(Register::D0, 0);
                         return Some(Ok(()));
@@ -4431,15 +4445,23 @@ impl super::TrapDispatcher {
                     return Some(Ok(()));
                 }
 
-                if let Some(reference) = self.serial_driver.ref_info(ref_num) {
-                    if !self.serial_driver.output_open(reference.port) {
+                if let Some(reference) =
+                    self.serial_driver.with_ref(|driver| driver.ref_info(ref_num))
+                {
+                    if !self
+                        .serial_driver
+                        .with_ref(|driver| driver.output_open(reference.port))
+                    {
                         bus.write_long(pb + 40, 0);
                         bus.write_word(pb + 16, (-28i16) as u16); // notOpenErr
                         cpu.write_reg(Register::D0, (-28i32) as u32);
                         return Some(Ok(()));
                     }
                     let bytes = bus.read_bytes(buffer, request_count);
-                    match self.serial_driver.write_output(reference.port, &bytes) {
+                    match self
+                        .serial_driver
+                        .with_mut(|driver| driver.write_output(reference.port, &bytes))
+                    {
                         Ok(written) => {
                             bus.write_long(pb + 40, written as u32);
                             bus.write_word(pb + 16, 0);
@@ -4551,7 +4573,9 @@ impl super::TrapDispatcher {
                     false
                 };
                 let closed_resource_file = self.close_resource_file_refnum(bus, ref_num);
-                let closed_serial = self.serial_driver.close_ref(ref_num);
+                let closed_serial = self
+                    .serial_driver
+                    .with_mut(|driver| driver.close_ref(ref_num));
                 let err: i16 = if closed_file || closed_resource_file || closed_serial {
                     0
                 } else if self.synthetic_drivers.remove(&ref_num).is_some() {

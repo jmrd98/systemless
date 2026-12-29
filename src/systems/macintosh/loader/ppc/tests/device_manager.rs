@@ -83,6 +83,38 @@ fn open_driver_reports_open_err_and_clears_the_output_refnum() {
 }
 
 #[test]
+fn open_driver_uses_configured_serial_channel() {
+    let pef = synthetic_pef_with_import(b"OpenDriver");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.enable_for_test());
+    let name = PPC_DATA_BASE + 0x1000;
+    let refnum = PPC_DATA_BASE + 0x1040;
+    loaded.memory.add_region(name, vec![0; 0x42]);
+    loaded.memory.write_u16_be(refnum, 0x7fff).unwrap();
+    write_ppc_pstring(&mut loaded.memory, name, b".AOut");
+    loaded.cpu.gpr[3] = name;
+    loaded.cpu.gpr[4] = refnum;
+
+    let probe = loaded.run_with_hle_imports(64);
+
+    assert_eq!(probe.handled_import_count, 1);
+    assert_eq!(probe.unsupported_import_index, None);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    let opened = loaded.memory.read_u16_be(refnum).unwrap() as i16;
+    assert!(opened > 0);
+    assert_eq!(
+        loaded
+            .process_file_system
+            .serial_driver
+            .with_ref(|driver| driver.ref_info(opened as u16).map(|r| (r.port, r.side))),
+        Some((0, crate::trap::serial::SerialSide::Output))
+    );
+}
+
+#[test]
 fn import_bindings_classify_printing_imports() {
     for (symbol, operation) in [
         ("PrClose", PpcPrintingCompatibilityOperation::PrClose),
