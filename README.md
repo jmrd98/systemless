@@ -390,6 +390,12 @@ systemless --fullscreen path/to/game.sit
 systemless --mount path/to/disc1.iso path/to/installed-game-folder
 ```
 
+On Unix, build with `cargo build --features serial-unix` to enable
+`--serial-a PATH` and `--serial-b PATH` for the classic modem and printer
+serial drivers. Each path is opened as a device; no shell command is run.
+Without the feature, specifying either option is rejected. No host serial
+device is selected by default.
+
 On macOS, desktop windows open at the guest’s logical resolution: an 800×600
 guest gets an 800×600-point content area (1600×1200 backing pixels on a 2× Retina
 display). Oversized windows shrink to fit the monitor. Other platforms use an

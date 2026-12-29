@@ -2,7 +2,7 @@
 
 Status: working design note for branch `feature/serial-driver` (fork `origin`).
 
-## Verified implementation checkpoint (2026-12-28)
+## Verified implementation checkpoint (2026-12-29)
 
 - `FixtureRunnerConfig` exposes `serial_port_a` and `serial_port_b`; runner
   construction applies those paths to the shared serial dispatcher.
@@ -12,19 +12,28 @@ Status: working design note for branch `feature/serial-driver` (fork `origin`).
 - The shared channel is used by the 68K and PPC Device Manager paths. The PPC
   runner polls configured host devices after a guest slice and schedules a
   pending read completion before the next callback pass.
-- `--serial-a` / `--serial-b` CLI flags and their propagation through desktop
-  and headless launch configuration are not implemented yet.
-- CI's library test step enables `serial-unix`, so PTY adapter coverage runs.
+- The CLI accepts `--serial-a PATH` and `--serial-b PATH` and propagates them
+  through GUI, regular headless, timed headless, and play-script launches.
+  Supplying either path requires a Unix build with Cargo feature `serial-unix`.
+- CI enables `serial-unix` in the library and desktop test steps, so PTY and
+  CLI path coverage run.
 - Verified on the Linux development host:
-  - `cargo build --release` — passed.
-  - `cargo check --no-default-features` — passed.
-  - `cargo test --lib --features test-support,serial-unix` — 9,300 passed,
-    10 ignored.
-  - `cargo test --bin systemless --features test-support -- --test-threads=1`
-    — 205 passed, 5 ignored.
-  - `cargo package --locked` — passed.
-- `cargo fmt --all -- --check` still reports broad formatting drift in the
-  repository; no unrelated mass-formatting was applied.
+  - `cargo build --locked --release` — passed.
+  - `cargo check --locked --no-default-features` — passed.
+  - `cargo test --locked --lib --features test-support,serial-unix` — 9,300
+    passed, 10 ignored.
+  - `cargo test --locked --lib --features test-support,debug,serial-unix` —
+    9,381 passed, 10 ignored.
+  - `cargo test --locked --bin systemless --features test-support,serial-unix
+    -- --test-threads=1` — 206 passed, 5 ignored.
+  - `cargo test --locked --bin systemless --features debug-server,serial-unix
+    -- --test-threads=1` — 201 passed, 4 ignored.
+  - The no-feature `serial_cli_validation_requires_the_optional_unix_backend`
+    test passed; path arguments are rejected without the feature.
+  - `cargo tree --no-default-features --edges normal --depth 1` excludes
+    `libc`; adding `serial-unix` includes it.
+- `rustfmt --check` still reports broad formatting drift in touched files,
+  including unrelated regions; no mass-formatting was applied.
 
 
 ## Goal
@@ -260,10 +269,8 @@ Required tests:
 
 ## Implementation notes
 
-- Add CLI options for port A and port B host paths (e.g. `--serial-a PATH`,
-  `--serial-b PATH`) and propagate them through desktop/headless launch
-  configuration. `FixtureRunnerConfig::serial_port_a` and
-  `serial_port_b` already provide the library API.
+- `FixtureRunnerConfig::serial_port_a` and `serial_port_b` provide the library
+  API; the CLI options above configure the same paths in all launch modes.
 - Keep the synthetic path when no path is configured; do not make
   `/dev/ttyS0` an implicit default.
 - The host adapter opens the configured device path directly; use raw termios
@@ -280,8 +287,6 @@ Required tests:
 
 ## Open decisions on resume
 
-- Final CLI flag names and whether both ports are always listed or only
-  configured ones.
 - Whether status `csCode 9` reports BasiliskII's literal `9` or merely a
   defined version byte (tests currently require non-sentinel).
 - Whether `SerReset` should accept additional Mac constants (`stop15`,
