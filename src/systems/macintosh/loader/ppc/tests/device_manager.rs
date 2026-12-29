@@ -509,7 +509,7 @@ fn async_pbread_waits_for_serial_input() {
 #[cfg(all(unix, feature = "serial-unix"))]
 fn ppc_serial_pty_poll_completes_pending_read() {
     use std::io::Write;
-    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::io::FromRawFd;
 
     let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
     assert!(master_fd >= 0, "posix_openpt failed");
@@ -560,18 +560,8 @@ fn ppc_serial_pty_poll_completes_pending_read() {
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
     assert!(loaded.pending_file_completions.is_empty());
 
-    let observer = std::fs::OpenOptions::new()
-        .read(true)
-        .open(slave_path)
-        .unwrap();
     master.write_all(b"data").unwrap();
-    let mut readiness = libc::pollfd {
-        fd: observer.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    assert_eq!(unsafe { libc::poll(&mut readiness, 1, 1000) }, 1);
-    assert_ne!(readiness.revents & libc::POLLIN, 0);
+    crate::systems::macintosh::trap::serial::wait_for_pty_input(&slave_path);
 
     assert_eq!(loaded.serial_poll_host_input(), 4);
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(PPC_NO_ERR as u16));

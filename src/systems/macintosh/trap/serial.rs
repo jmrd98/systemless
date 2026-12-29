@@ -38,6 +38,32 @@ pub(crate) struct SerialDriverState {
     refs: HashMap<u16, SerialRef>,
 }
 
+#[cfg(all(test, unix, feature = "serial-unix"))]
+pub(crate) fn wait_for_pty_input(path: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+
+    let observer = std::fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .expect("open PTY slave observer");
+    let mut readiness = libc::pollfd {
+        fd: observer.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // PTY master writes may reach the slave line discipline on a workqueue.
+    assert_eq!(
+        unsafe { libc::poll(&mut readiness, 1, 1000) },
+        1,
+        "PTY slave did not become readable"
+    );
+    assert_ne!(
+        readiness.revents & libc::POLLIN,
+        0,
+        "PTY slave poll returned without input readiness"
+    );
+}
+
 impl Clone for SerialDriverState {
     fn clone(&self) -> Self {
         Self {
