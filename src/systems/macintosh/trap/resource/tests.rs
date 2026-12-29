@@ -15501,11 +15501,25 @@ fn unix_serial_pty_async_read_completes_on_poll() {
 fn unix_serial_pty_getbuf_reports_host_input() {
     use std::io::Write;
 
+    use std::os::unix::io::AsRawFd;
+
     let (mut master, slave_path) = open_test_pty();
     let (mut disp, mut cpu, mut bus) = setup();
-    disp.configure_serial_port_path(0, slave_path);
+    disp.configure_serial_port_path(0, slave_path.clone());
     let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let observer = std::fs::OpenOptions::new()
+        .read(true)
+        .open(slave_path)
+        .unwrap();
     master.write_all(b"abc").unwrap();
+    let mut readiness = libc::pollfd {
+        fd: observer.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Wait for the PTY line discipline to publish the just-written input.
+    assert_eq!(unsafe { libc::poll(&mut readiness, 1, 1000) }, 1);
+    assert_ne!(readiness.revents & libc::POLLIN, 0);
 
     assert_eq!(
         serial_test_status(&mut disp, &mut cpu, &mut bus, input, 2, [0u8; 12]),
