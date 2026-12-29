@@ -183,12 +183,20 @@ impl SerialDriverState {
         cs_code: u16,
         cs_param: &mut [u8; 12],
     ) -> i16 {
-        if !self.ports[reference.port].output_open {
+        let port = &mut self.ports[reference.port];
+        if !port.output_open {
             return NOT_OPEN_ERR;
         }
+
         match cs_code {
-            1 => {
-                self.ports[reference.port].input.clear();
+            1 | 27 => {
+                #[cfg(all(unix, feature = "serial-unix"))]
+                if let Some(file) = port.file.as_ref() {
+                    if apply_host_flush(file).is_err() {
+                        return CONTROL_ERR;
+                    }
+                }
+                port.input.clear();
                 NO_ERR
             }
             8 => {
@@ -196,17 +204,79 @@ impl SerialDriverState {
                 if !Self::valid_config(config) {
                     return PARAM_ERR;
                 }
-                self.ports[reference.port].config_word = config;
+                #[cfg(all(unix, feature = "serial-unix"))]
+                if let Some(file) = port.file.as_ref() {
+                    if apply_host_config(file, config).is_err() {
+                        return CONTROL_ERR;
+                    }
+                }
+                port.config_word = config;
                 NO_ERR
             }
-            9 => NO_ERR,
-            10 | 11 | 12 | 14 | 16 | 17 | 18 | 19 | 20 | 27 | 28 | 30 | 31 => NO_ERR,
-            115 | 230 | 0x4A46 | 0x6A66 => NO_ERR,
+            9 | 19 | 20 => NO_ERR,
+            0x6A66 => NO_ERR, // BasiliskII handles SetPollWrite in the core.
+            10 | 14 | 28 => {
+                #[cfg(all(unix, feature = "serial-unix"))]
+                if let Some(file) = port.file.as_ref() {
+                    if apply_host_handshake(file, cs_param, cs_code != 10).is_err() {
+                        return CONTROL_ERR;
+                    }
+                }
+                NO_ERR
+            }
+            11 | 12 => {
+                #[cfg(all(unix, feature = "serial-unix"))]
+                if let Some(file) = port.file.as_ref() {
+                    if apply_host_break(file, cs_code == 12).is_err() {
+                        return CONTROL_ERR;
+                    }
+                }
+                NO_ERR
+            }
             13 => {
                 let requested = u16::from_be_bytes([cs_param[0], cs_param[1]]);
                 let actual = Self::clamp_baud(requested);
+                #[cfg(all(unix, feature = "serial-unix"))]
+                if let Some(file) = port.file.as_ref() {
+                    if apply_host_baud(file, actual as u32).is_err() {
+                        return CONTROL_ERR;
+                    }
+                }
                 cs_param[0..2].copy_from_slice(&actual.to_be_bytes());
-                self.ports[reference.port].baud_rate = actual;
+                port.baud_rate = actual;
+                NO_ERR
+            }
+            16 => {
+                #[cfg(all(unix, feature = "serial-unix"))]
+                if let Some(file) = port.file.as_ref() {
+                    if apply_host_hupcl(file, cs_param[0] & 0x80 == 0).is_err() {
+                        return CONTROL_ERR;
+                    }
+                }
+                NO_ERR
+            }
+            17 | 18 | 30 | 31 => {
+                #[cfg(all(unix, feature = "serial-unix"))]
+                if let Some(file) = port.file.as_ref() {
+                    let line = if cs_code == 17 || cs_code == 18 {
+                        libc::TIOCM_DTR
+                    } else {
+                        libc::TIOCM_RTS
+                    };
+                    if apply_host_modem_line(file, line, cs_code == 17 || cs_code == 30).is_err() {
+                        return CONTROL_ERR;
+                    }
+                }
+                NO_ERR
+            }
+            115 | 230 | 0x4A46 => {
+                #[cfg(all(unix, feature = "serial-unix"))]
+                if let Some(file) = port.file.as_ref() {
+                    let rate = if cs_code == 115 { 115_200 } else { 230_400 };
+                    if apply_host_baud(file, rate).is_err() {
+                        return CONTROL_ERR;
+                    }
+                }
                 NO_ERR
             }
             _ => CONTROL_ERR,
@@ -441,6 +511,245 @@ impl SerialDriverState {
     }
 }
 
+#[cfg(all(unix, feature = "serial-unix"))]
+fn update_host_termios(
+    file: &File,
+    update: impl FnOnce(&mut libc::termios) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    // SAFETY: `file` owns the descriptor, and `mode` is a writable termios value.
+    let mut mode: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut mode) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let original = mode;
+    update(&mut mode)?;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &mode) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Err(error);
+    }
+
+    // Some tty drivers silently discard unsupported flags while returning success.
+    let mut applied: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut applied) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Err(error);
+    }
+    let matches = applied.c_iflag == mode.c_iflag
+        && applied.c_oflag == mode.c_oflag
+        && applied.c_cflag == mode.c_cflag
+        && applied.c_lflag == mode.c_lflag
+        && unsafe { libc::cfgetispeed(&applied) == libc::cfgetispeed(&mode) }
+        && unsafe { libc::cfgetospeed(&applied) == libc::cfgetospeed(&mode) };
+    if !matches {
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "host tty did not apply requested termios state",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "serial-unix"))]
+fn host_speed(rate: u32) -> Option<libc::speed_t> {
+    Some(match rate {
+        50 => libc::B50,
+        75 => libc::B75,
+        110 => libc::B110,
+        134 => libc::B134,
+        150 => libc::B150,
+        200 => libc::B200,
+        300 => libc::B300,
+        600 => libc::B600,
+        1200 => libc::B1200,
+        1800 => libc::B1800,
+        2400 => libc::B2400,
+        4800 => libc::B4800,
+        9600 => libc::B9600,
+        19200 => libc::B19200,
+        38400 => libc::B38400,
+        57600 => libc::B57600,
+        115200 => libc::B115200,
+        230400 => libc::B230400,
+        _ => return None,
+    })
+}
+
+#[cfg(all(unix, feature = "serial-unix"))]
+fn set_host_speed(mode: &mut libc::termios, rate: u32) -> std::io::Result<()> {
+    let speed = host_speed(rate).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsupported serial baud rate")
+    })?;
+    if unsafe { libc::cfsetispeed(mode, speed) } != 0
+        || unsafe { libc::cfsetospeed(mode, speed) } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "serial-unix"))]
+fn apply_host_config(file: &File, config: u16) -> std::io::Result<()> {
+    let baud = match config & 0x03ff {
+        763 => 150,
+        380 => 300,
+        189 => 600,
+        94 => 1200,
+        62 => 1800,
+        46 => 2400,
+        22 => 4800,
+        10 => 9600,
+        4 => 19200,
+        1 => 38400,
+        0 => 57600,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsupported serial config baud",
+            ));
+        }
+    };
+    update_host_termios(file, |mode| {
+        mode.c_cflag &= !(libc::CSTOPB | libc::CSIZE | libc::PARENB | libc::PARODD);
+        if config & 0xc000 == 0xc000 {
+            mode.c_cflag |= libc::CSTOPB;
+        }
+        match config & 0x0c00 {
+            0x0000 => mode.c_cflag |= libc::CS5,
+            0x0400 => mode.c_cflag |= libc::CS6,
+            0x0800 => mode.c_cflag |= libc::CS7,
+            0x0c00 => mode.c_cflag |= libc::CS8,
+            _ => unreachable!("validated serial data bits"),
+        }
+        mode.c_iflag &= !libc::INPCK;
+        match config & 0x3000 {
+            0x0000 => {}
+            0x1000 => {
+                mode.c_iflag |= libc::INPCK;
+                mode.c_cflag |= libc::PARENB | libc::PARODD;
+            }
+            0x3000 => {
+                mode.c_iflag |= libc::INPCK;
+                mode.c_cflag |= libc::PARENB;
+            }
+            _ => unreachable!("validated serial parity"),
+        }
+        set_host_speed(mode, baud)
+    })
+}
+
+#[cfg(all(unix, feature = "serial-unix"))]
+fn apply_host_baud(file: &File, rate: u32) -> std::io::Result<()> {
+    update_host_termios(file, |mode| set_host_speed(mode, rate))
+}
+
+#[cfg(all(unix, feature = "serial-unix"))]
+fn apply_host_handshake(
+    file: &File,
+    cs_param: &[u8; 12],
+    with_dtr: bool,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        update_host_termios(file, |mode| {
+            let enabled = cs_param[1] != 0 || (with_dtr && cs_param[7] != 0);
+            if enabled {
+                mode.c_cflag |= libc::CRTSCTS;
+            } else {
+                mode.c_cflag &= !libc::CRTSCTS;
+            }
+            Ok(())
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, cs_param, with_dtr);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "serial hardware flow control is unavailable on this platform",
+        ))
+    }
+}
+
+#[cfg(all(unix, feature = "serial-unix"))]
+fn apply_host_hupcl(file: &File, enabled: bool) -> std::io::Result<()> {
+    update_host_termios(file, |mode| {
+        if enabled {
+            mode.c_cflag |= libc::HUPCL;
+        } else {
+            mode.c_cflag &= !libc::HUPCL;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(unix, feature = "serial-unix", target_os = "linux"))]
+fn apply_host_break(file: &File, asserted: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let request = if asserted {
+        libc::TIOCSBRK
+    } else {
+        libc::TIOCCBRK
+    };
+    if unsafe { libc::ioctl(file.as_raw_fd(), request) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "serial-unix", not(target_os = "linux")))]
+fn apply_host_break(_file: &File, _asserted: bool) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "serial break control is unavailable on this platform",
+    ))
+}
+
+#[cfg(all(unix, feature = "serial-unix"))]
+fn apply_host_flush(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    if unsafe { libc::tcflush(file.as_raw_fd(), libc::TCIOFLUSH) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "serial-unix", target_os = "linux"))]
+fn apply_host_modem_line(file: &File, line: libc::c_int, asserted: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mut line = line;
+    let request = if asserted {
+        libc::TIOCMBIS
+    } else {
+        libc::TIOCMBIC
+    };
+    if unsafe { libc::ioctl(file.as_raw_fd(), request, &mut line) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "serial-unix", not(target_os = "linux")))]
+fn apply_host_modem_line(_file: &File, _line: libc::c_int, _asserted: bool) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "serial modem-line control is unavailable on this platform",
+    ))
+}
 fn read_host_device(file: &mut File, max: usize) -> std::io::Result<Vec<u8>> {
     #[cfg(all(unix, feature = "serial-unix"))]
     let disconnected = {
@@ -536,7 +845,7 @@ impl super::dispatch::TrapDispatcher {
     ) -> i16 {
         let (result, aborted) = self.serial_driver.with_mut(|driver| {
             let result = driver.control(reference, cs_code, cs_param);
-            let aborted = if result == NO_ERR && cs_code == 1 {
+            let aborted = if cs_code == 1 && result != NOT_OPEN_ERR {
                 driver.cancel_pending_reads(reference.port)
             } else {
                 Vec::new()
@@ -617,5 +926,208 @@ impl super::dispatch::TrapDispatcher {
             total += data.len();
         }
         total
+    }
+}
+#[cfg(all(test, unix, feature = "serial-unix"))]
+mod unix_backend_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    fn open_test_pty() -> (File, PathBuf) {
+        // SAFETY: each returned descriptor is checked and transferred to File.
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0, "posix_openpt failed");
+            assert_eq!(libc::grantpt(master), 0, "grantpt failed");
+            assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
+            let name = libc::ptsname(master);
+            assert!(!name.is_null(), "ptsname failed");
+            let path = std::ffi::CStr::from_ptr(name)
+                .to_str()
+                .expect("PTY path is UTF-8")
+                .into();
+            (File::from_raw_fd(master), path)
+        }
+    }
+
+    fn open_test_driver(path: PathBuf) -> (SerialDriverState, SerialRef) {
+        let mut driver = SerialDriverState::default();
+        driver.configure_port_path(0, path);
+        assert_eq!(driver.open_channel(0, SerialSide::Output), NO_ERR);
+        (
+            driver,
+            SerialRef {
+                port: 0,
+                side: SerialSide::Output,
+            },
+        )
+    }
+
+    fn current_termios(driver: &SerialDriverState) -> libc::termios {
+        let fd = driver.ports[0]
+            .file
+            .as_ref()
+            .expect("opened PTY")
+            .as_raw_fd();
+        // SAFETY: the driver retains the PTY file descriptor and `termios` is writable.
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(fd, &mut termios) }, 0);
+        termios
+    }
+    fn assert_same_termios(left: &libc::termios, right: &libc::termios) {
+        assert_eq!(left.c_iflag, right.c_iflag);
+        assert_eq!(left.c_oflag, right.c_oflag);
+        assert_eq!(left.c_cflag, right.c_cflag);
+        assert_eq!(left.c_lflag, right.c_lflag);
+        assert_eq!(unsafe { libc::cfgetispeed(left) }, unsafe {
+            libc::cfgetispeed(right)
+        });
+        assert_eq!(unsafe { libc::cfgetospeed(left) }, unsafe {
+            libc::cfgetospeed(right)
+        });
+    }
+
+    #[test]
+    fn pty_control_applies_config_and_baud_to_host_termios() {
+        let (_master, path) = open_test_pty();
+        let (mut driver, reference) = open_test_driver(path);
+
+        let mut config = [0u8; 12];
+        config[0..2].copy_from_slice(&0xCC0Au16.to_be_bytes());
+        assert_eq!(driver.control(reference, 8, &mut config), NO_ERR);
+        let termios = current_termios(&driver);
+        assert_eq!(termios.c_cflag & libc::CSIZE, libc::CS8);
+        assert_ne!(termios.c_cflag & libc::CSTOPB, 0);
+        assert_eq!(termios.c_cflag & libc::PARENB, 0);
+        assert_eq!(termios.c_iflag & libc::INPCK, 0);
+        assert_eq!(unsafe { libc::cfgetispeed(&termios) }, libc::B9600);
+        assert_eq!(unsafe { libc::cfgetospeed(&termios) }, libc::B9600);
+
+        // A PTY may silently reject CS6; that must return controlErr and roll back.
+        let before_six_bit = current_termios(&driver);
+        config[0..2].copy_from_slice(&0xD40Au16.to_be_bytes());
+        let result = driver.control(reference, 8, &mut config);
+        let termios = current_termios(&driver);
+        if result == NO_ERR {
+            assert_eq!(termios.c_cflag & libc::CSIZE, libc::CS6);
+            assert_ne!(termios.c_cflag & libc::PARENB, 0);
+            assert_ne!(termios.c_cflag & libc::PARODD, 0);
+            assert_ne!(termios.c_iflag & libc::INPCK, 0);
+        } else {
+            assert_eq!(result, CONTROL_ERR);
+            assert_same_termios(&termios, &before_six_bit);
+        }
+
+        // Odd parity uses POSIX c_cflag bits, not BasiliskII's c_oflag typo.
+        let before_odd = current_termios(&driver);
+        config[0..2].copy_from_slice(&0xDC0Au16.to_be_bytes());
+        let result = driver.control(reference, 8, &mut config);
+        let termios = current_termios(&driver);
+        if result == NO_ERR {
+            assert_eq!(termios.c_cflag & libc::CSIZE, libc::CS8);
+            assert_ne!(termios.c_cflag & libc::PARENB, 0);
+            assert_ne!(termios.c_cflag & libc::PARODD, 0);
+            assert_ne!(termios.c_iflag & libc::INPCK, 0);
+        } else {
+            assert_eq!(result, CONTROL_ERR);
+            assert_same_termios(&termios, &before_odd);
+        }
+
+        let before_even = current_termios(&driver);
+        config[0..2].copy_from_slice(&0xFC0Au16.to_be_bytes());
+        let result = driver.control(reference, 8, &mut config);
+        let termios = current_termios(&driver);
+        if result == NO_ERR {
+            assert_eq!(termios.c_cflag & libc::CSIZE, libc::CS8);
+            assert_ne!(termios.c_cflag & libc::PARENB, 0);
+            assert_eq!(termios.c_cflag & libc::PARODD, 0);
+            assert_ne!(termios.c_iflag & libc::INPCK, 0);
+        } else {
+            assert_eq!(result, CONTROL_ERR);
+            assert_same_termios(&termios, &before_even);
+        }
+
+        let mut baud = [0u8; 12];
+        baud[0..2].copy_from_slice(&19200u16.to_be_bytes());
+        assert_eq!(driver.control(reference, 13, &mut baud), NO_ERR);
+        assert_eq!(u16::from_be_bytes([baud[0], baud[1]]), 19200);
+        let termios = current_termios(&driver);
+        assert_eq!(unsafe { libc::cfgetispeed(&termios) }, libc::B19200);
+        assert_eq!(unsafe { libc::cfgetospeed(&termios) }, libc::B19200);
+
+        for (code, speed) in [
+            (115, libc::B115200),
+            (230, libc::B230400),
+            (0x4A46, libc::B230400),
+        ] {
+            let before = current_termios(&driver);
+            let result = driver.control(reference, code, &mut [0; 12]);
+            let termios = current_termios(&driver);
+            if result == NO_ERR {
+                assert_eq!(unsafe { libc::cfgetispeed(&termios) }, speed);
+                assert_eq!(unsafe { libc::cfgetospeed(&termios) }, speed);
+            } else {
+                assert_eq!(result, CONTROL_ERR);
+                assert_same_termios(&termios, &before);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut handshake = [0u8; 12];
+            handshake[1] = 1; // SerShk.fCTS
+            let before = current_termios(&driver);
+            let result = driver.control(reference, 10, &mut handshake);
+            let termios = current_termios(&driver);
+            if result == NO_ERR {
+                assert_ne!(termios.c_cflag & libc::CRTSCTS, 0);
+            } else {
+                assert_eq!(result, CONTROL_ERR);
+                assert_same_termios(&termios, &before);
+            }
+
+            handshake[1] = 0;
+            handshake[7] = 1; // SerShk.fDTR, honored by the extended call
+            let before = current_termios(&driver);
+            let result = driver.control(reference, 14, &mut handshake);
+            let termios = current_termios(&driver);
+            if result == NO_ERR {
+                assert_ne!(termios.c_cflag & libc::CRTSCTS, 0);
+            } else {
+                assert_eq!(result, CONTROL_ERR);
+                assert_same_termios(&termios, &before);
+            }
+
+            let before = current_termios(&driver);
+            let result = driver.control(reference, 10, &mut handshake);
+            let termios = current_termios(&driver);
+            if result == NO_ERR {
+                assert_eq!(termios.c_cflag & libc::CRTSCTS, 0);
+            } else {
+                assert_eq!(result, CONTROL_ERR);
+                assert_same_termios(&termios, &before);
+            }
+        }
+    }
+
+    #[test]
+    fn pty_misc_control_changes_hupcl_and_flushes_channel() {
+        let (mut master, path) = open_test_pty();
+        let (mut driver, reference) = open_test_driver(path.clone());
+
+        let mut options = [0u8; 12];
+        options[0] = 0x80; // Preserve DTR means clear HUPCL.
+        assert_eq!(driver.control(reference, 16, &mut options), NO_ERR);
+        assert_eq!(current_termios(&driver).c_cflag & libc::HUPCL, 0);
+
+        options[0] = 0;
+        assert_eq!(driver.control(reference, 16, &mut options), NO_ERR);
+        assert_ne!(current_termios(&driver).c_cflag & libc::HUPCL, 0);
+
+        master.write_all(b"flush").unwrap();
+        wait_for_pty_input(&path);
+        assert_eq!(driver.control(reference, 27, &mut [0; 12]), NO_ERR);
+        assert!(driver.read_host_input(0, 5).unwrap().is_empty());
     }
 }

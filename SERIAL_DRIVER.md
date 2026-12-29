@@ -190,21 +190,21 @@ BasiliskII Unix supports these guest-visible control calls:
 
 | csCode | Behavior |
 | --- | --- |
-| 1 | `KillIO`: flush output/input and wait for pending I/O; pending requests finish with `abortErr` and zero byte count |
-| 8 | `SerReset`: configure stop bits, parity, data bits, baud; invalid config returns `paramErr` |
+| 1 | `KillIO`: cancel pending reads with `abortErr` and zero byte count; flush the configured host tty; host flush failure returns `controlErr` |
+| 8 | `SerReset`: apply stop bits, parity, data bits, and baud to the opened tty; invalid config returns `paramErr`, host apply failure returns `controlErr` |
 | 9 | `SerSetBuf`: returns `noErr`; buffer selection is ignored (no internal guest buffer) |
-| 10 | `SerHShake`: apply handshake flags; `noErr` |
-| 11 | `SerClrBrk`: no-op `noErr` |
-| 12 | `SerSetBrk`: assert break (`tcsendbreak`); `noErr` |
-| 13 | Set baud word, clamp to supported rate, write actual rate back to `csParam`; `noErr` |
-| 14, 28 | Handshake with DTR/RS-232 option; `noErr` |
-| 16 | Misc options: bit 7 controls `HUPCL`/preserve DTR; `noErr` |
-| 17, 18 | Assert/negate DTR; `noErr` |
+| 10 | `SerHShake`: apply CTS hardware flow control; unsupported platform or host apply failure returns `controlErr` |
+| 11 | `SerClrBrk`: clear the host break; unsupported platform or host failure returns `controlErr` |
+| 12 | `SerSetBrk`: assert the host break until cleared; unsupported platform or host failure returns `controlErr` |
+| 13 | Set baud word, clamp to supported rate, write actual rate back to `csParam`; host apply failure returns `controlErr` |
+| 14, 28 | Apply CTS/DTR handshake flags; unsupported platform or host apply failure returns `controlErr` |
+| 16 | Misc options: bit 7 controls `HUPCL`/preserve DTR; host apply failure returns `controlErr` |
+| 17, 18 | Assert/negate DTR; unsupported device or host ioctl failure returns `controlErr` |
 | 19, 20 | Parity replacement: accepted no-op; `noErr` |
-| 27 | Reset channel: flush; `noErr` |
-| 30, 31 | Assert/negate RTS; `noErr` |
-| 115 | 115.2K baud mode; `noErr` |
-| 230, `'JF'` | 230.4K/high-speed mode; `noErr` |
+| 27 | Reset channel: flush host input/output; host failure returns `controlErr` |
+| 30, 31 | Assert/negate RTS; unsupported device or host ioctl failure returns `controlErr` |
+| 115 | 115.2K baud mode; host apply failure returns `controlErr` |
+| 230, `'JF'` | 230.4K/high-speed mode; host apply failure returns `controlErr` |
 | `'jf'` | Poll-write flag handled in core serial dispatch; `noErr` |
 | 15, 21–26, 29, unknown | `controlErr` |
 
@@ -212,6 +212,18 @@ BasiliskII Unix supports these guest-visible control calls:
 no/odd/even parity, 5–8 data bits, and supported baud table entries
 (150, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600).
 Invalid/unsupported combinations return `paramErr`.
+On a configured Unix tty, each update starts from live `tcgetattr` state and applies
+the changed settings to the opened descriptor, preserving unrelated termios bits.
+Host failures and termios readback mismatches return `controlErr`; a readback
+mismatch triggers an attempt to restore the prior termios state. Systemless places
+`PARENB`/`PARODD` in `c_cflag`, the POSIX termios field; the BasiliskII Unix
+implementation writes those parity flags to `c_oflag`. PTY backend tests require
+readback to match whenever a control returns `noErr`, and verify unsupported settings
+return an error without changing the prior settings.
+Apple's `SerSetBrk` keeps the output line in the break state until `SerClrBrk`;
+BasiliskII instead sends a timed `tcsendbreak` and implements clear as a no-op.
+Systemless uses `TIOCSBRK`/`TIOCCBRK` on Linux to honor Apple's set/clear contract,
+and reports `controlErr` where the host backend cannot apply it.
 
 ### Status codes
 
