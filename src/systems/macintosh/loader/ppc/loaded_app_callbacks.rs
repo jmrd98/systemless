@@ -39,6 +39,28 @@ impl PpcLoadedApp {
         total
     }
 
+    pub(crate) fn serial_poll_host_output(&mut self) -> usize {
+        let mut completed = 0;
+        for port in 0..2 {
+            let write = self
+                .process_file_system
+                .serial_driver
+                .with_mut(|driver| driver.poll_pending_write(port));
+            if let Some(write) = write {
+                let _ = self
+                    .memory
+                    .write_u32_be(write.parameter_block + 40, write.actual_count as u32);
+                let _ = self
+                    .memory
+                    .write_u16_be(write.parameter_block + 16, write.result as u16);
+                self.pending_file_completions
+                    .push_back((write.parameter_block, write.completion_addr));
+                completed += 1;
+            }
+        }
+        completed
+    }
+
     pub(crate) fn serial_receive_input(&mut self, port: usize, bytes: &[u8]) -> usize {
         let completed = self
             .process_file_system

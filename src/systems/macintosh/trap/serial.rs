@@ -87,6 +87,7 @@ struct SerialPortState {
     output: Vec<u8>,
     cumulative_errors: u16,
     pending_read: VecDeque<SerialPendingRead>,
+    pending_write: VecDeque<SerialPendingWrite>,
     read_error: Option<i16>,
 }
 
@@ -96,6 +97,21 @@ struct SerialPendingRead {
     buffer: u32,
     count: usize,
     completion_addr: u32,
+}
+
+#[derive(Debug)]
+struct SerialPendingWrite {
+    parameter_block: u32,
+    completion_addr: u32,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SerialWriteCompletion {
+    pub(crate) parameter_block: u32,
+    pub(crate) completion_addr: u32,
+    pub(crate) result: i16,
+    pub(crate) actual_count: usize,
 }
 
 impl SerialPortState {
@@ -111,6 +127,7 @@ impl SerialPortState {
             output: self.output.clone(),
             cumulative_errors: self.cumulative_errors,
             pending_read: VecDeque::new(),
+            pending_write: VecDeque::new(),
             read_error: None,
         }
     }
@@ -338,10 +355,17 @@ impl SerialDriverState {
             port.file = None;
             port.input.clear();
             port.read_error = None;
-            port.pending_read
+            let mut pending = port
+                .pending_read
                 .drain(..)
                 .map(|pending| (pending.parameter_block, pending.completion_addr))
-                .collect()
+                .collect::<Vec<_>>();
+            pending.extend(
+                port.pending_write
+                    .drain(..)
+                    .map(|pending| (pending.parameter_block, pending.completion_addr)),
+            );
+            pending
         } else {
             Vec::new()
         };
@@ -362,6 +386,44 @@ impl SerialDriverState {
         }
         state.output.extend_from_slice(bytes);
         Ok(bytes.len())
+    }
+
+    pub(crate) fn queue_pending_write(
+        &mut self,
+        port: usize,
+        parameter_block: u32,
+        completion_addr: u32,
+        bytes: Vec<u8>,
+    ) {
+        self.ports[port]
+            .pending_write
+            .push_back(SerialPendingWrite {
+                parameter_block,
+                completion_addr,
+                bytes,
+            });
+    }
+
+    pub(crate) fn poll_pending_write(&mut self, port: usize) -> Option<SerialWriteCompletion> {
+        let state = &mut self.ports[port];
+        let pending = state.pending_write.pop_front()?;
+        let (result, actual_count) = if let Some(file) = state.file.as_mut() {
+            match file.write(&pending.bytes) {
+                Ok(actual_count) => (NO_ERR, actual_count),
+                Err(_) => (WRITE_ERR, 0),
+            }
+        } else if state.device_path.is_some() {
+            (WRITE_ERR, 0)
+        } else {
+            state.output.extend_from_slice(&pending.bytes);
+            (NO_ERR, pending.bytes.len())
+        };
+        Some(SerialWriteCompletion {
+            parameter_block: pending.parameter_block,
+            completion_addr: pending.completion_addr,
+            result,
+            actual_count,
+        })
     }
 
     #[cfg(test)]
@@ -397,12 +459,20 @@ impl SerialDriverState {
             .collect()
     }
 
-    pub(crate) fn cancel_pending_reads(&mut self, port: usize) -> Vec<(u32, u32)> {
-        self.ports[port]
+    pub(crate) fn cancel_pending_io(&mut self, port: usize) -> Vec<(u32, u32)> {
+        let state = &mut self.ports[port];
+        let mut pending = state
             .pending_read
             .drain(..)
-            .map(|pending| (pending.parameter_block, pending.completion_addr))
-            .collect()
+            .map(|request| (request.parameter_block, request.completion_addr))
+            .collect::<Vec<_>>();
+        pending.extend(
+            state
+                .pending_write
+                .drain(..)
+                .map(|request| (request.parameter_block, request.completion_addr)),
+        );
+        pending
     }
 
     pub(crate) fn deliver_input_to_pending_reads(
@@ -471,7 +541,7 @@ impl SerialDriverState {
                     port.cumulative_errors as u8,
                     0, // xOffSent
                     u8::from(!port.pending_read.is_empty()),
-                    0, // wrPend
+                    u8::from(!port.pending_write.is_empty()),
                     0, // ctsHold
                     0, // xOffHold
                     0, // dsrHold
@@ -861,7 +931,7 @@ impl super::dispatch::TrapDispatcher {
         let (result, aborted) = self.serial_driver.with_mut(|driver| {
             let result = driver.control(reference, cs_code, cs_param);
             let aborted = if cs_code == 1 && result != NOT_OPEN_ERR {
-                driver.cancel_pending_reads(reference.port)
+                driver.cancel_pending_io(reference.port)
             } else {
                 Vec::new()
             };
@@ -914,6 +984,30 @@ impl super::dispatch::TrapDispatcher {
             }
         }
         total
+    }
+
+    pub(crate) fn serial_poll_host_output(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+    ) -> usize {
+        let mut completed = 0;
+        for port in 0..2 {
+            let write = self
+                .serial_driver
+                .with_mut(|driver| driver.poll_pending_write(port));
+            if let Some(write) = write {
+                bus.write_long(write.parameter_block + 40, write.actual_count as u32);
+                self.pending_file_completions.push_back(
+                    crate::process_context::PendingFileCompletion {
+                        parameter_block: write.parameter_block,
+                        completion_addr: write.completion_addr,
+                        result: write.result,
+                    },
+                );
+                completed += 1;
+            }
+        }
+        completed
     }
 
     /// Feed bytes received from a serial peer into a channel and complete a

@@ -247,7 +247,7 @@ fn ppc_serial_compat(
             let (result, pending_pbs) = serial_driver.with_mut(|driver| {
                 let result = driver.control(reference, 1, &mut param);
                 let pending_pbs = if result == 0 {
-                    driver.cancel_pending_reads(reference.port)
+                    driver.cancel_pending_io(reference.port)
                 } else {
                     Vec::new()
                 };

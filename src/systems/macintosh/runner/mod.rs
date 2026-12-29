@@ -7973,6 +7973,7 @@ impl FixtureRunner {
             // application can inspect pending serial parameter blocks.
             if !sound_work_only && !self.callback_suspends_guest_clock() {
                 self.dispatcher.serial_poll_host_input(&mut self.bus);
+                self.dispatcher.serial_poll_host_output(&mut self.bus);
             }
 
             // File Manager async completions are interrupt work. Deliver a
@@ -9478,6 +9479,7 @@ impl FixtureRunner {
                 )
             });
         ppc_app.serial_poll_host_input();
+        ppc_app.serial_poll_host_output();
         let profile_run_us = elapsed_profile_micros(profile_run_start);
         let ppc_cycles = ppc_run_result_cycles(probe.result);
         let mut thread_switcher_cycles = 0u64;

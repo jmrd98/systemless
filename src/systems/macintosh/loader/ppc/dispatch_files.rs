@@ -101,6 +101,20 @@ fn ppc_serial_pb_write(
 ) -> i16 {
     let completion_addr = memory.read_u32_be(pb + 12).unwrap_or(0);
     let opened = serial_driver.with_ref(|driver| driver.output_open(reference.port));
+    if asynchronous && opened {
+        let buffer = memory.read_u32_be(pb + 32).unwrap_or(0);
+        let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
+        let bytes: Vec<u8> = (0..request)
+            .filter_map(|index| memory.read_u8(buffer + index as u32))
+            .collect();
+        serial_driver.with_mut(|driver| {
+            driver.queue_pending_write(reference.port, pb, completion_addr, bytes)
+        });
+        let _ = memory.write_u32_be(pb + 40, 0);
+        let _ = memory.write_u16_be(pb + 16, 1);
+        return 0;
+    }
+
     let result = if !opened {
         -28
     } else {
