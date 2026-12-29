@@ -22,6 +22,8 @@ pub(super) struct RuntimeConfig {
     pub native_integrations: bool,
     pub addressing_24_bit: bool,
     pub screen_depth: Option<u16>,
+    pub serial_port_a: Option<PathBuf>,
+    pub serial_port_b: Option<PathBuf>,
     pub ui_theme: systemless::systems::macintosh::ui_theme::UiThemeId,
     pub debug_socket: Option<PathBuf>,
     /// `--guest-date`: guest clock at launch, in seconds since 1904.
@@ -81,6 +83,8 @@ impl RuntimeOwner {
                     config.ui_theme,
                 );
                 driver.gpu = config.gpu;
+                driver.serial_port_a = config.serial_port_a.clone();
+                driver.serial_port_b = config.serial_port_b.clone();
                 driver.mounts = config.mounts;
                 driver.settled_frame_presentation = config.settled_frame_presentation;
                 driver.fit_game_window = config.fit_game_window;
@@ -313,6 +317,8 @@ mod tests {
             native_integrations: false,
             addressing_24_bit: false,
             screen_depth: Some(8),
+            serial_port_a: None,
+            serial_port_b: None,
             ui_theme: systemless::systems::macintosh::ui_theme::UiThemeId::ClassicSystem7,
             debug_socket: None,
             guest_start_time: None,

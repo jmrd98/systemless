@@ -409,6 +409,16 @@ struct Cli {
     #[arg(long, value_name = "BITS", value_parser = parse_screen_depth)]
     screen_depth: Option<u16>,
 
+    /// Open the classic modem serial port at this Unix device path. Requires
+    /// the crate's `serial-unix` feature; never executes shell commands.
+    #[arg(long = "serial-a", value_name = "PATH")]
+    serial_port_a: Option<PathBuf>,
+
+    /// Open the classic printer serial port at this Unix device path. Requires
+    /// the crate's `serial-unix` feature; never executes shell commands.
+    #[arg(long = "serial-b", value_name = "PATH")]
+    serial_port_b: Option<PathBuf>,
+
     /// Guest screen size in pixels, such as 640x480 (defaults to 800x600).
     /// Same as setting SYSTEMLESS_SCREEN_WIDTH and SYSTEMLESS_SCREEN_HEIGHT
     #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_screen_size)]
@@ -468,6 +478,18 @@ struct Cli {
     /// runs start paused until the client resumes or steps execution.
     #[arg(long, value_name = "PATH")]
     debug_socket: Option<PathBuf>,
+}
+
+fn validate_serial_backend(
+    port_a: Option<&PathBuf>,
+    port_b: Option<&PathBuf>,
+) -> Result<(), String> {
+    if (port_a.is_some() || port_b.is_some()) && !cfg!(all(unix, feature = "serial-unix")) {
+        return Err(
+            "serial device paths require a Unix build with Cargo feature `serial-unix`".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Seconds from 1904-01-01T00:00:00, the classic Mac OS clock origin, to a
@@ -1317,12 +1339,16 @@ impl App {
         mounts: &[PathBuf],
         settled_frame_presentation: bool,
         guest_start_time: Option<u32>,
+        serial_port_a: Option<PathBuf>,
+        serial_port_b: Option<PathBuf>,
     ) {
         if let Some(driver) = self.driver.as_mut() {
             driver.gpu = gpu;
             driver.mounts = mounts.to_vec();
             driver.settled_frame_presentation = settled_frame_presentation;
             driver.guest_start_time = guest_start_time;
+            driver.serial_port_a = serial_port_a;
+            driver.serial_port_b = serial_port_b;
         }
     }
 
@@ -4112,6 +4138,8 @@ fn run_gui(
     gpu_fallback: renderer_selection::GpuFallback,
     settled_frame_presentation: bool,
     guest_start_time: Option<u32>,
+    serial_port_a: Option<PathBuf>,
+    serial_port_b: Option<PathBuf>,
 ) {
     let event_loop = EventLoop::new().expect("Failed to create event loop");
     eprintln!(
@@ -4147,6 +4175,8 @@ fn run_gui(
         native_integrations,
         addressing_24_bit,
         screen_depth,
+        serial_port_a: serial_port_a.clone(),
+        serial_port_b: serial_port_b.clone(),
         ui_theme,
         debug_socket: debug_socket.clone(),
         gpu: use_wgpu,
@@ -4180,6 +4210,8 @@ fn run_gui(
         &config.mounts,
         config.settled_frame_presentation,
         config.guest_start_time,
+        serial_port_a,
+        serial_port_b,
     );
     #[cfg(target_os = "windows")]
     {
@@ -4358,6 +4390,8 @@ fn guest_exit(runner: &FixtureRunner) -> Option<GuestExit> {
 fn run_headless(
     game_path: &std::path::Path,
     mounts: &[PathBuf],
+    serial_port_a: Option<PathBuf>,
+    serial_port_b: Option<PathBuf>,
     max_instructions: usize,
     addressing_24_bit: bool,
     screen_depth: Option<u16>,
@@ -4373,6 +4407,9 @@ fn run_headless(
     eprintln!("[HEADLESS] Max instructions: {}", max_instructions);
 
     let mut session = MacintoshSession::new(!addressing_24_bit, screen_depth);
+    session
+        .runner_mut()
+        .configure_serial_port_paths(serial_port_a, serial_port_b);
     session.runner_mut().set_ui_theme(ui_theme);
     if gpu {
         session
@@ -4649,6 +4686,12 @@ fn main() {
     let cli = Cli::parse()
         .validate_renderer()
         .unwrap_or_else(|error| error.exit());
+    validate_serial_backend(cli.serial_port_a.as_ref(), cli.serial_port_b.as_ref()).unwrap_or_else(
+        |error| {
+            eprintln!("Error: {error}");
+            std::process::exit(2);
+        },
+    );
     if let Some(folder) = &cli.install_folder {
         // Launch preferences must be set before the runtime threads start.
         unsafe { std::env::set_var("SYSTEMLESS_INSTALL_FOLDER", folder) };
@@ -4716,6 +4759,8 @@ fn main() {
                 .unwrap_or(3_871_497_600),
             cli.addressing_24_bit,
             cli.screen_depth,
+            cli.serial_port_a.clone(),
+            cli.serial_port_b.clone(),
             cli.ui_theme,
             use_wgpu,
         ) {
@@ -4797,6 +4842,8 @@ fn main() {
                     .unwrap_or(3_871_497_600),
                 cli.addressing_24_bit,
                 cli.screen_depth,
+                cli.serial_port_a.clone(),
+                cli.serial_port_b.clone(),
                 &script,
                 cli.ui_theme,
                 cli.debug_socket,
@@ -4806,6 +4853,8 @@ fn main() {
             run_headless(
                 &game_path,
                 &cli.mounts,
+                cli.serial_port_a.clone(),
+                cli.serial_port_b.clone(),
                 cli.max_instructions.unwrap_or(5_000_000),
                 cli.addressing_24_bit,
                 cli.screen_depth,
@@ -4837,6 +4886,8 @@ fn main() {
             cli.gpu_fallback.unwrap_or_default(),
             cli.present_settled_frames,
             cli.guest_date,
+            cli.serial_port_a.clone(),
+            cli.serial_port_b.clone(),
         );
     }
 }
@@ -5421,6 +5472,10 @@ mod tests {
             "systemless-default",
             "--max-instructions",
             "1234",
+            "--serial-a",
+            "/dev/pts/3",
+            "--serial-b",
+            "/dev/pts/4",
             "game.sit",
         ])
         .expect("runner options should parse");
@@ -5437,6 +5492,22 @@ mod tests {
         assert_eq!(cli.display_scale, Some(2));
         assert_eq!(cli.ui_theme, UiThemeId::SystemlessDefault);
         assert_eq!(cli.max_instructions, Some(1234));
+        assert_eq!(cli.serial_port_a, Some(PathBuf::from("/dev/pts/3")));
+        assert_eq!(cli.serial_port_b, Some(PathBuf::from("/dev/pts/4")));
+    }
+
+    #[test]
+    fn serial_cli_validation_requires_the_optional_unix_backend() {
+        assert!(validate_serial_backend(None, None).is_ok());
+        let result = validate_serial_backend(Some(&PathBuf::from("/dev/pts/3")), None);
+        if cfg!(all(unix, feature = "serial-unix")) {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "serial device paths require a Unix build with Cargo feature `serial-unix`"
+            );
+        }
     }
 
     #[test]
@@ -5824,11 +5895,20 @@ mod tests {
     fn serial_desktop_driver_receives_mount_volumes_and_guest_date() {
         let mut app = App::new(PathBuf::from("dummy"), false, true, false, 8);
         let mounts = vec![PathBuf::from("/disc.iso"), PathBuf::from("/second disc")];
-        app.configure_serial_driver(true, &mounts, false, Some(2_967_667_200));
+        app.configure_serial_driver(
+            true,
+            &mounts,
+            false,
+            Some(2_967_667_200),
+            Some(PathBuf::from("/dev/pts/3")),
+            Some(PathBuf::from("/dev/pts/4")),
+        );
         let driver = app.driver.as_ref().expect("serial runtime driver");
         assert_eq!(driver.mounts, mounts);
         assert!(driver.gpu);
         assert_eq!(driver.guest_start_time, Some(2_967_667_200));
+        assert_eq!(driver.serial_port_a, Some(PathBuf::from("/dev/pts/3")));
+        assert_eq!(driver.serial_port_b, Some(PathBuf::from("/dev/pts/4")));
     }
 
     #[test]

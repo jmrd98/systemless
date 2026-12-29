@@ -66,6 +66,8 @@ pub(super) struct GuiDriver {
     /// `--guest-date`: guest clock at launch, in seconds since 1904; the host
     /// clock when unset.
     pub(super) guest_start_time: Option<u32>,
+    pub(super) serial_port_a: Option<PathBuf>,
+    pub(super) serial_port_b: Option<PathBuf>,
     arrows_as_numpad: bool,
     #[cfg(target_os = "macos")]
     native_integrations: bool,
@@ -169,6 +171,8 @@ impl GuiDriver {
             settled_frame_presentation: false,
             fit_game_window: false,
             guest_start_time: None,
+            serial_port_a: None,
+            serial_port_b: None,
             arrows_as_numpad,
             addressing_24_bit,
             screen_depth,
@@ -190,6 +194,7 @@ impl GuiDriver {
             }
             None => game::new_runner_with_addressing(!self.addressing_24_bit),
         };
+        runner.configure_serial_port_paths(self.serial_port_a.clone(), self.serial_port_b.clone());
         runner.set_ui_theme(self.ui_theme);
         if let Some(start_time) = self.guest_start_time {
             runner.set_app_start_time(start_time);

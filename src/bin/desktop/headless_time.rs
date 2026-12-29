@@ -155,6 +155,8 @@ pub(super) fn run(
     start_time: u32,
     addressing_24_bit: bool,
     screen_depth: Option<u16>,
+    serial_port_a: Option<std::path::PathBuf>,
+    serial_port_b: Option<std::path::PathBuf>,
     script: &[ScriptedInput],
     theme: UiThemeId,
     debug_socket: Option<std::path::PathBuf>,
@@ -168,6 +170,7 @@ pub(super) fn run(
         Some(depth) => game::new_runner_with_configuration(!addressing_24_bit, depth),
         None => game::new_runner_with_addressing(!addressing_24_bit),
     };
+    runner.configure_serial_port_paths(serial_port_a, serial_port_b);
     runner.set_ui_theme(theme);
     if gpu {
         runner.set_classic_gl_gpu_renderer(Box::new(

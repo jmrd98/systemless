@@ -425,6 +425,8 @@ pub(super) fn run(
     start_time: u32,
     addressing_24_bit: bool,
     depth: Option<u16>,
+    serial_port_a: Option<std::path::PathBuf>,
+    serial_port_b: Option<std::path::PathBuf>,
     theme: UiThemeId,
     gpu: bool,
 ) -> Result<(), String> {
@@ -453,6 +455,7 @@ pub(super) fn run(
             Some(d) => game::new_runner_with_configuration(!addressing_24_bit, d),
             None => game::new_runner_with_addressing(!addressing_24_bit),
         };
+        runner.configure_serial_port_paths(serial_port_a, serial_port_b);
         runner.set_application_partition_size(script.application_partition_size);
         report.application_partition_size = script.application_partition_size;
         runner.set_ui_theme(theme);

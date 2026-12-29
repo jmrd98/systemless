@@ -2171,6 +2171,23 @@ impl FixtureRunner {
         Self::new_with_file_system(ram_size, config, SharedProcessFileSystem::default())
     }
 
+    /// Configure host serial devices on an already-created runner before guest
+    /// code opens `.AOut` or `.BOut`. `None` leaves that port unchanged.
+    pub fn configure_serial_port_paths(
+        &mut self,
+        port_a: Option<std::path::PathBuf>,
+        port_b: Option<std::path::PathBuf>,
+    ) {
+        if let Some(path) = port_a {
+            self.config.serial_port_a = Some(path.clone());
+            self.dispatcher.configure_serial_port_path(0, path);
+        }
+        if let Some(path) = port_b {
+            self.config.serial_port_b = Some(path.clone());
+            self.dispatcher.configure_serial_port_path(1, path);
+        }
+    }
+
     fn new_with_file_system(
         ram_size: usize,
         config: FixtureRunnerConfig,
