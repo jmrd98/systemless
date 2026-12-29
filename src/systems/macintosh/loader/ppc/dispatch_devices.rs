@@ -158,6 +158,27 @@ pub(super) fn dispatch_device_import(
                 let _ = memory.write_u16_be(pb + 16, result as u16);
                 return Some(PpcImportAction::Return(ppc_i16_result(result)));
             }
+            if let Some(reference) = pb
+                .checked_add(24)
+                .and_then(|p| memory.read_u16_be(p))
+                .and_then(|refnum| {
+                    serial_driver.with_ref(|driver| driver.ref_info(refnum))
+                })
+            {
+                let cs_code = memory.read_u16_be(pb + 26).unwrap_or(0);
+                let mut cs_param = [0u8; 12];
+                for (index, byte) in cs_param.iter_mut().enumerate() {
+                    *byte = memory.read_u8(pb + 28 + index as u32).unwrap_or(0);
+                }
+                let result = serial_driver.with_mut(|driver| {
+                    driver.control(reference, cs_code, &mut cs_param)
+                });
+                for (index, byte) in cs_param.iter().enumerate() {
+                    let _ = memory.write_u8(pb + 28 + index as u32, *byte);
+                }
+                let _ = memory.write_u16_be(pb + 16, result as u16);
+                return Some(PpcImportAction::Return(ppc_i16_result(result)));
+            }
             Some(PpcImportAction::Return(ppc_i16_result(ppc_pb_control(
                 cpu,
                 memory,
@@ -167,9 +188,33 @@ pub(super) fn dispatch_device_import(
                 toolbox_startup,
             ))))
         }
-        PpcImportDispatcherTarget::PBStatus => Some(PpcImportAction::Return(ppc_i16_result(
-            ppc_pb_status(cpu, memory),
-        ))),
+        PpcImportDispatcherTarget::PBStatus => {
+            let pb = cpu.gpr[3];
+            if let Some(reference) = pb
+                .checked_add(24)
+                .and_then(|p| memory.read_u16_be(p))
+                .and_then(|refnum| {
+                    serial_driver.with_ref(|driver| driver.ref_info(refnum))
+                })
+            {
+                let cs_code = memory.read_u16_be(pb + 26).unwrap_or(0);
+                let mut cs_param = [0u8; 12];
+                for (index, byte) in cs_param.iter_mut().enumerate() {
+                    *byte = memory.read_u8(pb + 28 + index as u32).unwrap_or(0);
+                }
+                let result = serial_driver
+                    .with_mut(|driver| driver.status(reference, cs_code, &mut cs_param));
+                for (index, byte) in cs_param.iter().enumerate() {
+                    let _ = memory.write_u8(pb + 28 + index as u32, *byte);
+                }
+                let _ = memory.write_u16_be(pb + 16, result as u16);
+                return Some(PpcImportAction::Return(ppc_i16_result(result)));
+            }
+            Some(PpcImportAction::Return(ppc_i16_result(ppc_pb_status(
+                cpu,
+                memory,
+            ))))
+        }
         _ => None,
     }
 }
