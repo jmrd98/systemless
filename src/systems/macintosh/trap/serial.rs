@@ -104,7 +104,7 @@ impl SerialPortState {
             configured: self.configured,
             device_path: self.device_path.clone(),
             file: None,
-            output_open: self.output_open,
+            output_open: false,
             config_word: self.config_word,
             baud_rate: self.baud_rate,
             input: self.input.clone(),
@@ -157,7 +157,11 @@ impl SerialDriverState {
                 return OPEN_ERR;
             }
             match open_host_device(path) {
-                Ok(file) => self.ports[port].file = Some(file),
+                Ok(file) => {
+                    let state = &mut self.ports[port];
+                    state.file = Some(file);
+                    state.read_error = None;
+                }
                 Err(_) => return OPEN_ERR,
             }
         }
@@ -289,13 +293,18 @@ impl SerialDriverState {
     }
 
     pub(crate) fn read_host_input(&mut self, port: usize, max: usize) -> Result<Vec<u8>, i16> {
-        let Some(file) = self.ports[port].file.as_mut() else {
+        let state = &mut self.ports[port];
+        let Some(file) = state.file.as_mut() else {
+            if state.device_path.is_some() {
+                state.read_error = Some(READ_ERR);
+                return Err(READ_ERR);
+            }
             return Ok(Vec::new());
         };
         match read_host_device(file, max) {
             Ok(bytes) => Ok(bytes),
             Err(_) => {
-                self.ports[port].read_error = Some(READ_ERR);
+                state.read_error = Some(READ_ERR);
                 Err(READ_ERR)
             }
         }
@@ -312,6 +321,9 @@ impl SerialDriverState {
         }
         if let Some(file) = state.file.as_mut() {
             return read_host_device(file, max).map_err(|_| READ_ERR);
+        }
+        if state.device_path.is_some() {
+            return Err(READ_ERR);
         }
         Ok(Vec::new())
     }
@@ -344,6 +356,9 @@ impl SerialDriverState {
         let state = &mut self.ports[port];
         if let Some(file) = state.file.as_mut() {
             return file.write(bytes).map_err(|_| WRITE_ERR);
+        }
+        if state.device_path.is_some() {
+            return Err(WRITE_ERR);
         }
         state.output.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -931,7 +946,7 @@ impl super::dispatch::TrapDispatcher {
 #[cfg(all(test, unix, feature = "serial-unix"))]
 mod unix_backend_tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
 
     fn open_test_pty() -> (File, PathBuf) {
@@ -986,6 +1001,26 @@ mod unix_backend_tests {
         assert_eq!(unsafe { libc::cfgetospeed(left) }, unsafe {
             libc::cfgetospeed(right)
         });
+    }
+
+    #[test]
+    fn detached_configured_clone_reopens_backend_before_io() {
+        let (mut master, path) = open_test_pty();
+        let (driver, _) = open_test_driver(path.clone());
+        let mut detached = driver.clone();
+
+        assert_eq!(detached.write_output(0, b"lost"), Err(WRITE_ERR));
+        assert_eq!(detached.read_host_input(0, 2), Err(READ_ERR));
+        assert_eq!(detached.open_channel(0, SerialSide::Output), NO_ERR);
+
+        master.write_all(b"rx").unwrap();
+        wait_for_pty_input(&path);
+        assert_eq!(detached.take_input(0, 2).unwrap(), b"rx");
+
+        assert_eq!(detached.write_output(0, b"tx"), Ok(2));
+        let mut received = [0; 2];
+        master.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"tx");
     }
 
     #[test]
