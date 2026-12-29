@@ -15404,3 +15404,58 @@ fn configured_serial_open_errors_return_open_err() {
     assert_eq!(bus.read_word(pb + 16) as i16, -23);
     assert_eq!(bus.read_word(pb + 24), 0);
 }
+
+#[cfg(unix)]
+fn open_test_pty() -> (std::fs::File, std::path::PathBuf) {
+    use std::os::unix::io::FromRawFd;
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt failed");
+        assert_eq!(libc::grantpt(master), 0, "grantpt failed");
+        assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
+        let name = libc::ptsname(master);
+        assert!(!name.is_null(), "ptsname failed");
+        let path = std::ffi::CStr::from_ptr(name)
+            .to_str()
+            .unwrap()
+            .to_string();
+        (
+            std::fs::File::from_raw_fd(master),
+            std::path::PathBuf::from(path),
+        )
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn unix_serial_pty_round_trip() {
+    use std::io::{Read, Write};
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"hello"),
+        (0, 5)
+    );
+    let mut master_read = [0u8; 5];
+    master.read_exact(&mut master_read).unwrap();
+    assert_eq!(&master_read, b"hello");
+
+    master.write_all(b"world").unwrap();
+    let read_buf = bus.alloc(5);
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, read_buf);
+    bus.write_long(pb + 36, 5);
+    call(&mut disp, false, 0x02, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(pb + 16), 0);
+    assert_eq!(bus.read_long(pb + 40), 5);
+    assert_eq!(bus.read_bytes(read_buf, 5), b"world");
+}

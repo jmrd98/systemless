@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use crate::memory::MemoryBus;
@@ -99,7 +100,7 @@ impl SerialDriverState {
             if path.to_string_lossy().starts_with('|') {
                 return OPEN_ERR;
             }
-            match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            match open_host_device(path) {
                 Ok(file) => self.ports[port].file = Some(file),
                 Err(_) => return OPEN_ERR,
             }
@@ -157,8 +158,21 @@ impl SerialDriverState {
     }
 
     pub(crate) fn take_input(&mut self, port: usize, max: usize) -> Vec<u8> {
-        let available = self.ports[port].input.len().min(max);
-        self.ports[port].input.drain(..available).collect()
+        let state = &mut self.ports[port];
+        if !state.input.is_empty() {
+            let available = state.input.len().min(max);
+            return state.input.drain(..available).collect();
+        }
+        if let Some(file) = state.file.as_mut() {
+            let mut buffer = vec![0u8; max];
+            if let Ok(read) = file.read(&mut buffer) {
+                if read > 0 {
+                    buffer.truncate(read);
+                    return buffer;
+                }
+            }
+        }
+        Vec::new()
     }
 
     pub(crate) fn close_ref(&mut self, refnum: u16) -> bool {
@@ -175,9 +189,17 @@ impl SerialDriverState {
         true
     }
 
-    pub(crate) fn write_output(&mut self, port: usize, bytes: &[u8]) -> usize {
-        self.ports[port].output.extend_from_slice(bytes);
-        bytes.len()
+    pub(crate) fn write_output(
+        &mut self,
+        port: usize,
+        bytes: &[u8],
+    ) -> Result<usize, i16> {
+        let state = &mut self.ports[port];
+        if let Some(file) = state.file.as_mut() {
+            return file.write(bytes).map_err(|_| -59); // writErr
+        }
+        state.output.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
 
     #[cfg(test)]
@@ -262,6 +284,34 @@ impl SerialDriverState {
             port.configured = true;
         }
     }
+}
+
+#[cfg(unix)]
+fn open_host_device(path: &PathBuf) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    // SAFETY: fd is an open file descriptor owned by `file`.
+    unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut termios) == 0 {
+            libc::cfmakeraw(&mut termios);
+            termios.c_cflag |= libc::HUPCL;
+            libc::tcsetattr(fd, libc::TCSAFLUSH, &mut termios);
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_host_device(path: &PathBuf) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(path)
 }
 
 impl super::dispatch::TrapDispatcher {

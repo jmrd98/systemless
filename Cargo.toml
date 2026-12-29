@@ -58,6 +58,7 @@ hfsplus = "0.2.4"
 # Pure-Rust backend also supports browser archive loading.
 bzip2 = "0.6.1"
 base64 = "0.22"
+libc = "0.2"
 roxmltree = "0.21"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
@@ -157,7 +158,6 @@ name = "systemless"
 required-features = ["gui"]
 
 [dev-dependencies]
-libc = "0.2"
 hfsplus = { version = "0.2.4", features = ["testutil"] }
 tempfile = "3"
 

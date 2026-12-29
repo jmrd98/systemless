@@ -4439,10 +4439,18 @@ impl super::TrapDispatcher {
                         return Some(Ok(()));
                     }
                     let bytes = bus.read_bytes(buffer, request_count);
-                    let written = self.serial_driver.write_output(reference.port, &bytes);
-                    bus.write_long(pb + 40, written as u32);
-                    bus.write_word(pb + 16, 0);
-                    cpu.write_reg(Register::D0, 0);
+                    match self.serial_driver.write_output(reference.port, &bytes) {
+                        Ok(written) => {
+                            bus.write_long(pb + 40, written as u32);
+                            bus.write_word(pb + 16, 0);
+                            cpu.write_reg(Register::D0, 0);
+                        }
+                        Err(err) => {
+                            bus.write_long(pb + 40, 0);
+                            bus.write_word(pb + 16, err as u16);
+                            cpu.write_reg(Register::D0, err as i32 as u32);
+                        }
+                    }
                     return Some(Ok(()));
                 }
                 let Some(filename) = self.open_files.get(&ref_num).cloned() else {
