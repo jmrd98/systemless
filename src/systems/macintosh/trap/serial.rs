@@ -345,6 +345,27 @@ impl super::dispatch::TrapDispatcher {
         result
     }
 
+    /// Read any available bytes from configured host devices and feed them
+    /// into the shared serial channels.
+    pub(crate) fn serial_poll_host_input(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+    ) -> usize {
+        let mut total = 0;
+        for port in 0..2 {
+            let mut buffer = [0u8; 256];
+            let read = self.serial_driver.ports[port]
+                .file
+                .as_mut()
+                .and_then(|file| file.read(&mut buffer).ok())
+                .unwrap_or(0);
+            if read > 0 {
+                total += self.serial_receive_input(bus, port, &buffer[..read]);
+            }
+        }
+        total
+    }
+
     /// Feed bytes received from a serial peer into a channel and complete a
     /// pending read if one is waiting.
     pub(crate) fn serial_receive_input(

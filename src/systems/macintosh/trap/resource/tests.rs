@@ -15459,3 +15459,39 @@ fn unix_serial_pty_round_trip() {
     assert_eq!(bus.read_long(pb + 40), 5);
     assert_eq!(bus.read_bytes(read_buf, 5), b"world");
 }
+
+#[test]
+#[cfg(unix)]
+fn unix_serial_pty_async_read_completes_on_poll() {
+    use std::io::Write;
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let pb = 0x350000u32;
+    let read_buf = bus.alloc(8);
+    let completion_addr = 0x360000u32;
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, completion_addr);
+    bus.write_word(pb + 16, SERIAL_IN_PROGRESS);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, read_buf);
+    bus.write_long(pb + 36, 4);
+    call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
+    assert!(disp.pending_file_completions.is_empty());
+
+    master.write_all(b"data").unwrap();
+    disp.serial_poll_host_input(&mut bus);
+    assert_eq!(bus.read_bytes(read_buf, 4), b"data");
+    assert_eq!(bus.read_long(pb + 40), 4);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: pb,
+            completion_addr,
+            result: 0,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+}
