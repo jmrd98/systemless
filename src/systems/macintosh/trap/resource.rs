@@ -4313,11 +4313,51 @@ impl super::TrapDispatcher {
                         bus.write_long(pb + 40, 0);
                         cpu.write_reg(Register::D0, (-43i32) as u32);
                     }
-                } else if self.serial_driver.unopened_input_ref(ref_num) {
+                } else if let Some(reference) = self.serial_driver.ref_info(ref_num) {
                     self.recent_file_read = None;
-                    bus.write_word(pb + 16, (-28i16) as u16); // notOpenErr
+                    if !self.serial_driver.output_open(reference.port) {
+                        bus.write_word(pb + 16, (-28i16) as u16); // notOpenErr
+                        bus.write_long(pb + 40, 0);
+                        cpu.write_reg(Register::D0, (-28i32) as u32);
+                        return Some(Ok(()));
+                    }
+                    let bytes = self.serial_driver.take_input(reference.port, request_count);
+                    if !bytes.is_empty() {
+                        bus.write_bytes(buffer, &bytes);
+                        if async_call {
+                            self.pending_file_completions.push_back(
+                                crate::process_context::PendingFileCompletion {
+                                    parameter_block: pb,
+                                    completion_addr,
+                                    result: 0,
+                                },
+                            );
+                            bus.write_word(pb + 16, 1);
+                            cpu.write_reg(Register::D0, 0);
+                        } else {
+                            bus.write_long(pb + 40, bytes.len() as u32);
+                            bus.write_word(pb + 16, 0);
+                            bus.write_long(pb + 12, 0);
+                            cpu.write_reg(Register::D0, 0);
+                        }
+                        return Some(Ok(()));
+                    }
+                    if async_call {
+                        self.serial_driver.queue_read(
+                            reference.port,
+                            pb,
+                            buffer,
+                            request_count,
+                            completion_addr,
+                        );
+                        bus.write_word(pb + 16, 1);
+                        cpu.write_reg(Register::D0, 0);
+                        return Some(Ok(()));
+                    }
                     bus.write_long(pb + 40, 0);
-                    cpu.write_reg(Register::D0, (-28i32) as u32);
+                    bus.write_word(pb + 16, (-58i16) as u16); // readErr
+                    bus.write_long(pb + 12, 0);
+                    cpu.write_reg(Register::D0, (-58i32) as u32);
                     return Some(Ok(()));
                 } else if self.synthetic_drivers.contains_key(&ref_num) {
                     self.recent_file_read = None;

@@ -39,6 +39,15 @@ struct SerialPortState {
     baud_rate: u16,
     input: VecDeque<u8>,
     cumulative_errors: u16,
+    pending_read: Option<SerialPendingRead>,
+}
+
+#[derive(Debug)]
+struct SerialPendingRead {
+    parameter_block: u32,
+    buffer: u32,
+    count: usize,
+    completion_addr: u32,
 }
 
 impl SerialDriverState {
@@ -113,6 +122,27 @@ impl SerialDriverState {
         }
     }
 
+    pub(crate) fn take_input(&mut self, port: usize, max: usize) -> Vec<u8> {
+        let available = self.ports[port].input.len().min(max);
+        self.ports[port].input.drain(..available).collect()
+    }
+
+    pub(crate) fn queue_read(
+        &mut self,
+        port: usize,
+        parameter_block: u32,
+        buffer: u32,
+        count: usize,
+        completion_addr: u32,
+    ) {
+        self.ports[port].pending_read = Some(SerialPendingRead {
+            parameter_block,
+            buffer,
+            count,
+            completion_addr,
+        });
+    }
+
     pub(crate) fn status(
         &mut self,
         reference: SerialRef,
@@ -165,13 +195,6 @@ impl SerialDriverState {
             763 | 380 | 189 | 94 | 62 | 46 | 22 | 10 | 4 | 1 | 0
         );
         stop_ok && parity_ok && data_ok && baud_ok
-    }
-
-    /// A serial input ref whose shared output side has not been opened.
-    pub(crate) fn unopened_input_ref(&self, refnum: u16) -> bool {
-        self.refs.get(&refnum).is_some_and(|reference| {
-            reference.side == SerialSide::Input && !self.ports[reference.port].output_open
-        })
     }
 
     #[cfg(test)]
