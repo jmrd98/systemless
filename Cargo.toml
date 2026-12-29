@@ -162,6 +162,8 @@ required-features = ["gui"]
 [dev-dependencies]
 hfsplus = { version = "0.2.4", features = ["testutil"] }
 tempfile = "3"
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 # The 68k interpreter is the dominant hot path; fat LTO + a single
 # codegen unit let the optimizer inline across crates, which is worth
