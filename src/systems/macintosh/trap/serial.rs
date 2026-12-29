@@ -38,6 +38,7 @@ struct SerialPortState {
     config_word: u16,
     baud_rate: u16,
     input: VecDeque<u8>,
+    cumulative_errors: u16,
 }
 
 impl SerialDriverState {
@@ -121,6 +122,14 @@ impl SerialDriverState {
             2 => {
                 let count = self.ports[reference.port].input.len() as u32;
                 cs_param[0..4].copy_from_slice(&count.to_be_bytes());
+                NO_ERR
+            }
+            8 => {
+                let port = &mut self.ports[reference.port];
+                let mut status = [0u8; 8];
+                status[0..2].copy_from_slice(&port.cumulative_errors.to_be_bytes());
+                port.cumulative_errors = 0;
+                cs_param[0..8].copy_from_slice(&status);
                 NO_ERR
             }
             _ => STATUS_ERR,
