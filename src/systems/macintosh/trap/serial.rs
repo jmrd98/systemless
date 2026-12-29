@@ -87,6 +87,10 @@ impl SerialDriverState {
             return NOT_OPEN_ERR;
         }
         match cs_code {
+            1 => {
+                self.ports[reference.port].input.clear();
+                NO_ERR
+            }
             8 => {
                 let config = u16::from_be_bytes([cs_param[0], cs_param[1]]);
                 if !Self::valid_config(config) {
