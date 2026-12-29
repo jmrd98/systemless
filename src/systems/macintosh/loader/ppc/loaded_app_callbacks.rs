@@ -24,8 +24,8 @@ impl PpcLoadedApp {
                     let pending = self
                         .process_file_system
                         .serial_driver
-                        .with_mut(|driver| driver.take_pending_read_error(port));
-                    if let Some((parameter_block, completion, error)) = pending {
+                        .with_mut(|driver| driver.take_pending_read_errors(port));
+                    for (parameter_block, completion, error) in pending {
                         let _ = self.memory.write_u32_be(parameter_block + 40, 0);
                         let _ = self
                             .memory
@@ -43,20 +43,21 @@ impl PpcLoadedApp {
         let completed = self
             .process_file_system
             .serial_driver
-            .with_mut(|driver| driver.deliver_input_to_pending_read(port, bytes));
-        let Some((parameter_block, buffer, completion, data)) = completed else {
-            return 0;
-        };
-        for (offset, byte) in data.iter().copied().enumerate() {
-            let _ = self.memory.write_u8(buffer + offset as u32, byte);
+            .with_mut(|driver| driver.deliver_input_to_pending_reads(port, bytes));
+        let mut total = 0;
+        for (parameter_block, buffer, completion, data) in completed {
+            for (offset, byte) in data.iter().copied().enumerate() {
+                let _ = self.memory.write_u8(buffer + offset as u32, byte);
+            }
+            let _ = self
+                .memory
+                .write_u32_be(parameter_block + 40, data.len() as u32);
+            let _ = self.memory.write_u16_be(parameter_block + 16, 0);
+            self.pending_file_completions
+                .push_back((parameter_block, completion));
+            total += data.len();
         }
-        let _ = self
-            .memory
-            .write_u32_be(parameter_block + 40, data.len() as u32);
-        let _ = self.memory.write_u16_be(parameter_block + 16, 0);
-        self.pending_file_completions
-            .push_back((parameter_block, completion));
-        data.len()
+        total
     }
 
     #[allow(clippy::too_many_arguments)]

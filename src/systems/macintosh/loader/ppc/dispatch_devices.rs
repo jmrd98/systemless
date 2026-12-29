@@ -234,15 +234,8 @@ fn ppc_serial_compat(
     };
     match operation {
         PpcSerialOperation::CloseDriver => {
-            let (closed, pending_pb) = serial_driver.with_mut(|driver| {
-                let pending_pb = if reference.side == crate::trap::serial::SerialSide::Output {
-                    driver.cancel_pending_read(reference.port)
-                } else {
-                    None
-                };
-                (driver.close_ref(refnum), pending_pb)
-            });
-            if let Some((pb, completion)) = pending_pb {
+            let (closed, pending_pbs) = serial_driver.with_mut(|driver| driver.close_ref(refnum));
+            for (pb, completion) in pending_pbs {
                 let _ = memory.write_u16_be(pb + 16, (-27i16) as u16);
                 let _ = memory.write_u32_be(pb + 40, 0);
                 pending_file_completions.push_back((pb, completion));
@@ -251,16 +244,16 @@ fn ppc_serial_compat(
         }
         PpcSerialOperation::KillIO => {
             let mut param = [0u8; 12];
-            let (result, pending_pb) = serial_driver.with_mut(|driver| {
+            let (result, pending_pbs) = serial_driver.with_mut(|driver| {
                 let result = driver.control(reference, 1, &mut param);
-                let pending_pb = if result == 0 {
-                    driver.cancel_pending_read(reference.port)
+                let pending_pbs = if result == 0 {
+                    driver.cancel_pending_reads(reference.port)
                 } else {
-                    None
+                    Vec::new()
                 };
-                (result, pending_pb)
+                (result, pending_pbs)
             });
-            if let Some((pb, completion)) = pending_pb {
+            for (pb, completion) in pending_pbs {
                 let _ = memory.write_u16_be(pb + 16, (-27i16) as u16);
                 let _ = memory.write_u32_be(pb + 40, 0);
                 pending_file_completions.push_back((pb, completion));

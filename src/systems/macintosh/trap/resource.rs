@@ -4594,9 +4594,20 @@ impl super::TrapDispatcher {
                     false
                 };
                 let closed_resource_file = self.close_resource_file_refnum(bus, ref_num);
-                let closed_serial = self
+                let (closed_serial, pending_reads) = self
                     .serial_driver
                     .with_mut(|driver| driver.close_ref(ref_num));
+                for (parameter_block, completion_addr) in pending_reads {
+                    bus.write_word(parameter_block + 16, (-27i16) as u16);
+                    bus.write_long(parameter_block + 40, 0);
+                    self.pending_file_completions.push_back(
+                        crate::process_context::PendingFileCompletion {
+                            parameter_block,
+                            completion_addr,
+                            result: -27,
+                        },
+                    );
+                }
                 let err: i16 = if closed_file || closed_resource_file || closed_serial {
                     0
                 } else if self.synthetic_drivers.remove(&ref_num).is_some() {

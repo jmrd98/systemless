@@ -169,26 +169,19 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
         }
         PpcImportDispatcherTarget::PBClose => {
             let pb = cpu.gpr[3];
-            if let Some((refnum, reference)) = pb
+            if let Some(refnum) = pb
                 .checked_add(24)
                 .and_then(|address| memory.read_u16_be(address))
                 .and_then(|refnum| {
                     serial_driver.with_ref(|driver| {
-                        driver.ref_info(refnum).map(|reference| (refnum, reference))
+                        driver.ref_info(refnum).map(|_| refnum)
                     })
                 })
             {
-                let pending_pb = if reference.side == crate::trap::serial::SerialSide::Output {
-                    serial_driver.with_mut(|driver| driver.cancel_pending_read(reference.port))
-                } else {
-                    None
-                };
-                let result = if serial_driver.with_mut(|driver| driver.close_ref(refnum)) {
-                    PPC_NO_ERR
-                } else {
-                    -28
-                };
-                if let Some((pending_pb, completion)) = pending_pb {
+                let (closed, pending_pbs) =
+                    serial_driver.with_mut(|driver| driver.close_ref(refnum));
+                let result = if closed { PPC_NO_ERR } else { -28 };
+                for (pending_pb, completion) in pending_pbs {
                     let _ = memory.write_u16_be(pending_pb + 16, (-27i16) as u16);
                     let _ = memory.write_u32_be(pending_pb + 40, 0);
                     pending_file_completions.push_back((pending_pb, completion));

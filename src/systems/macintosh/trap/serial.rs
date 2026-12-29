@@ -86,7 +86,7 @@ struct SerialPortState {
     input: VecDeque<u8>,
     output: Vec<u8>,
     cumulative_errors: u16,
-    pending_read: Option<SerialPendingRead>,
+    pending_read: VecDeque<SerialPendingRead>,
     read_error: Option<i16>,
 }
 
@@ -110,7 +110,7 @@ impl SerialPortState {
             input: self.input.clone(),
             output: self.output.clone(),
             cumulative_errors: self.cumulative_errors,
-            pending_read: None,
+            pending_read: VecDeque::new(),
             read_error: None,
         }
     }
@@ -246,19 +246,24 @@ impl SerialDriverState {
         Ok(Vec::new())
     }
 
-    pub(crate) fn close_ref(&mut self, refnum: u16) -> bool {
+    pub(crate) fn close_ref(&mut self, refnum: u16) -> (bool, Vec<(u32, u32)>) {
         let Some(reference) = self.refs.remove(&refnum) else {
-            return false;
+            return (false, Vec::new());
         };
-        if reference.side == SerialSide::Output {
+        let pending = if reference.side == SerialSide::Output {
             let port = &mut self.ports[reference.port];
             port.output_open = false;
             port.file = None;
             port.input.clear();
-            port.pending_read = None;
             port.read_error = None;
-        }
-        true
+            port.pending_read
+                .drain(..)
+                .map(|pending| (pending.parameter_block, pending.completion_addr))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (true, pending)
     }
 
     pub(crate) fn write_output(
@@ -287,47 +292,60 @@ impl SerialDriverState {
         count: usize,
         completion_addr: u32,
     ) {
-        self.ports[port].pending_read = Some(SerialPendingRead {
-            parameter_block,
-            buffer,
-            count,
-            completion_addr,
-        });
-    }
-
-    pub(crate) fn take_pending_read_error(&mut self, port: usize) -> Option<(u32, u32, i16)> {
-        let pending = self.ports[port].pending_read.take()?;
-        let error = self.ports[port].read_error.take().unwrap_or(READ_ERR);
-        Some((pending.parameter_block, pending.completion_addr, error))
-    }
-
-    pub(crate) fn cancel_pending_read(&mut self, port: usize) -> Option<(u32, u32)> {
         self.ports[port]
             .pending_read
-            .take()
-            .map(|pending| (pending.parameter_block, pending.completion_addr))
+            .push_back(SerialPendingRead {
+                parameter_block,
+                buffer,
+                count,
+                completion_addr,
+            });
     }
 
-    pub(crate) fn deliver_input_to_pending_read(
+    pub(crate) fn take_pending_read_errors(&mut self, port: usize) -> Vec<(u32, u32, i16)> {
+        let state = &mut self.ports[port];
+        let error = state.read_error.take().unwrap_or(READ_ERR);
+        state
+            .pending_read
+            .drain(..)
+            .map(|pending| (pending.parameter_block, pending.completion_addr, error))
+            .collect()
+    }
+
+    pub(crate) fn cancel_pending_reads(&mut self, port: usize) -> Vec<(u32, u32)> {
+        self.ports[port]
+            .pending_read
+            .drain(..)
+            .map(|pending| (pending.parameter_block, pending.completion_addr))
+            .collect()
+    }
+
+    pub(crate) fn deliver_input_to_pending_reads(
         &mut self,
         port: usize,
         bytes: &[u8],
-    ) -> Option<(u32, u32, u32, Vec<u8>)> {
+    ) -> Vec<(u32, u32, u32, Vec<u8>)> {
         let state = &mut self.ports[port];
         state.input.extend(bytes);
-        let pending = state.pending_read.as_ref()?;
-        let count = pending.count.min(state.input.len());
-        if count == 0 {
-            return None;
+        let mut completed = Vec::new();
+        while let Some(pending) = state.pending_read.front() {
+            let count = pending.count.min(state.input.len());
+            if count == 0 {
+                break;
+            }
+            let pending = state
+                .pending_read
+                .pop_front()
+                .expect("pending read was checked");
+            let data = state.input.drain(..count).collect();
+            completed.push((
+                pending.parameter_block,
+                pending.buffer,
+                pending.completion_addr,
+                data,
+            ));
         }
-        let pending = state.pending_read.take().expect("pending read was checked");
-        let data = state.input.drain(..count).collect();
-        Some((
-            pending.parameter_block,
-            pending.buffer,
-            pending.completion_addr,
-            data,
-        ))
+        completed
     }
 
     pub(crate) fn status(
@@ -367,7 +385,7 @@ impl SerialDriverState {
                 let status = [
                     port.cumulative_errors as u8,
                     0, // xOffSent
-                    u8::from(port.pending_read.is_some()),
+                    u8::from(!port.pending_read.is_empty()),
                     0, // wrPend
                     0, // ctsHold
                     0, // xOffHold
@@ -519,18 +537,18 @@ impl super::dispatch::TrapDispatcher {
         let (result, aborted) = self.serial_driver.with_mut(|driver| {
             let result = driver.control(reference, cs_code, cs_param);
             let aborted = if result == NO_ERR && cs_code == 1 {
-                driver.ports[reference.port].pending_read.take()
+                driver.cancel_pending_reads(reference.port)
             } else {
-                None
+                Vec::new()
             };
             (result, aborted)
         });
-        if let Some(pending) = aborted {
-            bus.write_long(pending.parameter_block + 40, 0);
+        for (parameter_block, completion_addr) in aborted {
+            bus.write_long(parameter_block + 40, 0);
             self.pending_file_completions.push_back(
                 crate::process_context::PendingFileCompletion {
-                    parameter_block: pending.parameter_block,
-                    completion_addr: pending.completion_addr,
+                    parameter_block,
+                    completion_addr,
                     result: ABORT_ERR,
                 },
             );
@@ -553,20 +571,16 @@ impl super::dispatch::TrapDispatcher {
                 Ok(data) if !data.is_empty() => {
                     total += self.serial_receive_input(bus, port, &data);
                 }
-                Err(error) => {
-                    let pending = self.serial_driver.with_mut(|driver| {
-                        let pending = driver.ports[port].pending_read.take();
-                        if pending.is_some() {
-                            driver.ports[port].read_error = None;
-                        }
-                        pending
-                    });
-                    if let Some(pending) = pending {
-                        bus.write_long(pending.parameter_block + 40, 0);
+                Err(_) => {
+                    let pending = self
+                        .serial_driver
+                        .with_mut(|driver| driver.take_pending_read_errors(port));
+                    for (parameter_block, completion_addr, error) in pending {
+                        bus.write_long(parameter_block + 40, 0);
                         self.pending_file_completions.push_back(
                             crate::process_context::PendingFileCompletion {
-                                parameter_block: pending.parameter_block,
-                                completion_addr: pending.completion_addr,
+                                parameter_block,
+                                completion_addr,
                                 result: error,
                             },
                         );
@@ -586,30 +600,22 @@ impl super::dispatch::TrapDispatcher {
         port: usize,
         bytes: &[u8],
     ) -> usize {
-        let completed = self.serial_driver.with_mut(|driver| {
-            let state = &mut driver.ports[port];
-            state.input.extend(bytes);
-            let pending = state.pending_read.take()?;
-            let take = pending.count.min(state.input.len());
-            if take == 0 {
-                state.pending_read = Some(pending);
-                return None;
-            }
-            let data: Vec<u8> = state.input.drain(..take).collect();
-            Some((pending, data))
-        });
-        let Some((pending, data)) = completed else {
-            return 0;
-        };
-        bus.write_bytes(pending.buffer, &data);
-        bus.write_long(pending.parameter_block + 40, data.len() as u32);
-        self.pending_file_completions.push_back(
-            crate::process_context::PendingFileCompletion {
-                parameter_block: pending.parameter_block,
-                completion_addr: pending.completion_addr,
-                result: 0,
-            },
-        );
-        data.len()
+        let completed = self
+            .serial_driver
+            .with_mut(|driver| driver.deliver_input_to_pending_reads(port, bytes));
+        let mut total = 0;
+        for (parameter_block, buffer, completion_addr, data) in completed {
+            bus.write_bytes(buffer, &data);
+            bus.write_long(parameter_block + 40, data.len() as u32);
+            self.pending_file_completions.push_back(
+                crate::process_context::PendingFileCompletion {
+                    parameter_block,
+                    completion_addr,
+                    result: 0,
+                },
+            );
+            total += data.len();
+        }
+        total
     }
 }

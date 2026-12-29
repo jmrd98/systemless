@@ -15264,16 +15264,29 @@ fn serial_async_read_completes_once_on_peer_delivery() {
     let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
     let pb = 0x350000u32;
     let read_buf = bus.alloc(8);
+    let second_pb = pb + 0x100;
+    let second_read_buf = bus.alloc(8);
     let completion_addr = 0x360000u32;
+    let second_completion_addr = 0x360100u32;
     cpu.write_reg(Register::A0, pb);
     bus.write_long(pb + 12, completion_addr);
     bus.write_word(pb + 16, 0x7777);
     bus.write_word(pb + 24, input as u16);
     bus.write_long(pb + 32, read_buf);
-    bus.write_long(pb + 36, 4);
+    bus.write_long(pb + 36, 2);
 
     call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
     assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+    assert!(disp.pending_file_completions.is_empty());
+
+    cpu.write_reg(Register::A0, second_pb);
+    bus.write_long(second_pb + 12, second_completion_addr);
+    bus.write_word(second_pb + 16, 0x7777);
+    bus.write_word(second_pb + 24, input as u16);
+    bus.write_long(second_pb + 32, second_read_buf);
+    bus.write_long(second_pb + 36, 2);
+    call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
+    assert_eq!(bus.read_word(second_pb + 16), SERIAL_IN_PROGRESS);
     assert!(disp.pending_file_completions.is_empty());
 
     let status = serial_test_status(&mut disp, &mut cpu, &mut bus, input, 8, [0u8; 12]);
@@ -15281,14 +15294,25 @@ fn serial_async_read_completes_once_on_peer_delivery() {
     assert_eq!(bus.read_byte(SERIAL_TEST_CS_PARAM + 2), 1, "rdPend is set");
 
     assert_eq!(disp.serial_receive_input(&mut bus, 0, b"abcd"), 4);
-    assert_eq!(bus.read_bytes(read_buf, 4), b"abcd");
-    assert_eq!(bus.read_long(pb + 40), 4);
+    assert_eq!(bus.read_bytes(read_buf, 2), b"ab");
+    assert_eq!(bus.read_bytes(second_read_buf, 2), b"cd");
+    assert_eq!(bus.read_long(pb + 40), 2);
+    assert_eq!(bus.read_long(second_pb + 40), 2);
     assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_word(second_pb + 16), SERIAL_IN_PROGRESS);
     assert_eq!(
         disp.pending_file_completions.pop_front(),
         Some(crate::process_context::PendingFileCompletion {
             parameter_block: pb,
             completion_addr,
+            result: 0,
+        })
+    );
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: second_pb,
+            completion_addr: second_completion_addr,
             result: 0,
         })
     );
@@ -15307,14 +15331,25 @@ fn serial_killio_cancels_pending_read_once() {
     let (mut disp, mut cpu, mut bus) = setup();
     let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
     let pb = 0x350000u32;
+    let second_pb = pb + 0x100;
     let read_buf = bus.alloc(8);
+    let second_read_buf = bus.alloc(8);
     let completion_addr = 0x360000u32;
+    let second_completion_addr = 0x360100u32;
     cpu.write_reg(Register::A0, pb);
     bus.write_long(pb + 12, completion_addr);
     bus.write_word(pb + 16, SERIAL_IN_PROGRESS);
     bus.write_word(pb + 24, input as u16);
     bus.write_long(pb + 32, read_buf);
-    bus.write_long(pb + 36, 4);
+    bus.write_long(pb + 36, 2);
+    call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
+
+    cpu.write_reg(Register::A0, second_pb);
+    bus.write_long(second_pb + 12, second_completion_addr);
+    bus.write_word(second_pb + 16, SERIAL_IN_PROGRESS);
+    bus.write_word(second_pb + 24, input as u16);
+    bus.write_long(second_pb + 32, second_read_buf);
+    bus.write_long(second_pb + 36, 2);
     call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
 
     assert_eq!(
@@ -15322,11 +15357,20 @@ fn serial_killio_cancels_pending_read_once() {
         SERIAL_NO_ERR
     );
     assert_eq!(bus.read_long(pb + 40), 0);
+    assert_eq!(bus.read_long(second_pb + 40), 0);
     assert_eq!(
         disp.pending_file_completions.pop_front(),
         Some(crate::process_context::PendingFileCompletion {
             parameter_block: pb,
             completion_addr,
+            result: -27,
+        })
+    );
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: second_pb,
+            completion_addr: second_completion_addr,
             result: -27,
         })
     );

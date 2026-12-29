@@ -475,15 +475,26 @@ fn killio_aborts_pending_ppc_serial_read() {
     let in_refnum = loaded.memory.read_u16_be(in_ref).unwrap();
 
     let pb = region + 0x100;
+    let second_pb = region + 0x140;
     loaded.memory.write_u32_be(pb + 12, region + 0x300).unwrap();
     loaded.memory.write_u16_be(pb + 16, 0x7fff).unwrap();
     loaded.memory.write_u16_be(pb + 24, in_refnum).unwrap();
     loaded.memory.write_u32_be(pb + 32, region + 0x200).unwrap();
-    loaded.memory.write_u32_be(pb + 36, 4).unwrap();
+    loaded.memory.write_u32_be(pb + 36, 2).unwrap();
     loaded.cpu.gpr[3] = pb;
     run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
+
+    loaded.memory.write_u32_be(second_pb + 12, region + 0x340).unwrap();
+    loaded.memory.write_u16_be(second_pb + 16, 0x7fff).unwrap();
+    loaded.memory.write_u16_be(second_pb + 24, in_refnum).unwrap();
+    loaded.memory.write_u32_be(second_pb + 32, region + 0x240).unwrap();
+    loaded.memory.write_u32_be(second_pb + 36, 2).unwrap();
+    loaded.cpu.gpr[3] = second_pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u16_be(second_pb + 16), Some(1));
 
     loaded.cpu.gpr[3] = out_refnum as u32;
     run_test_import(
@@ -492,10 +503,16 @@ fn killio_aborts_pending_ppc_serial_read() {
     );
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some((-27i16) as u16));
+    assert_eq!(loaded.memory.read_u16_be(second_pb + 16), Some((-27i16) as u16));
     assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(0));
+    assert_eq!(loaded.memory.read_u32_be(second_pb + 40), Some(0));
     assert_eq!(
         loaded.pending_file_completions.pop_front(),
         Some((pb, region + 0x300))
+    );
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((second_pb, region + 0x340))
     );
     assert!(loaded.pending_file_completions.is_empty());
 
@@ -534,11 +551,12 @@ fn async_pbread_waits_for_serial_input() {
     let refnum = loaded.memory.read_u16_be(in_ref).unwrap();
 
     let pb = region + 0x100;
+    let second_pb = region + 0x140;
     loaded.memory.write_u32_be(pb + 12, region + 0x300).unwrap();
     loaded.memory.write_u16_be(pb + 16, 0x7fff).unwrap();
     loaded.memory.write_u16_be(pb + 24, refnum).unwrap();
     loaded.memory.write_u32_be(pb + 32, region + 0x200).unwrap();
-    loaded.memory.write_u32_be(pb + 36, 4).unwrap();
+    loaded.memory.write_u32_be(pb + 36, 2).unwrap();
     loaded.cpu.gpr[3] = pb;
     run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
 
@@ -548,6 +566,17 @@ fn async_pbread_waits_for_serial_input() {
         loaded.pending_file_completions.is_empty(),
         "a pending serial read must not queue an immediate completion callback"
     );
+
+    loaded.memory.write_u32_be(second_pb + 12, region + 0x340).unwrap();
+    loaded.memory.write_u16_be(second_pb + 16, 0x7fff).unwrap();
+    loaded.memory.write_u16_be(second_pb + 24, refnum).unwrap();
+    loaded.memory.write_u32_be(second_pb + 32, region + 0x240).unwrap();
+    loaded.memory.write_u32_be(second_pb + 36, 2).unwrap();
+    loaded.cpu.gpr[3] = second_pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u16_be(second_pb + 16), Some(1));
+    assert!(loaded.pending_file_completions.is_empty());
 
     let status_pb = region + 0x380;
     loaded.memory.write_u16_be(status_pb + 24, refnum).unwrap();
@@ -560,16 +589,26 @@ fn async_pbread_waits_for_serial_input() {
         Some(1),
         "rdPend is set"
     );
-    assert_eq!(loaded.serial_receive_input(0, b"data"), 4);
+    assert_eq!(loaded.serial_receive_input(0, b"abcd"), 4);
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(PPC_NO_ERR as u16));
-    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(4));
+    assert_eq!(loaded.memory.read_u16_be(second_pb + 16), Some(PPC_NO_ERR as u16));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(2));
+    assert_eq!(loaded.memory.read_u32_be(second_pb + 40), Some(2));
     assert_eq!(
-        ppc_memory_read_bytes(&mut loaded.memory, region + 0x200, 4),
-        Some(b"data".to_vec())
+        ppc_memory_read_bytes(&mut loaded.memory, region + 0x200, 2),
+        Some(b"ab".to_vec())
+    );
+    assert_eq!(
+        ppc_memory_read_bytes(&mut loaded.memory, region + 0x240, 2),
+        Some(b"cd".to_vec())
     );
     assert_eq!(
         loaded.pending_file_completions.pop_front(),
         Some((pb, region + 0x300))
+    );
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((second_pb, region + 0x340))
     );
     assert!(loaded.pending_file_completions.is_empty());
 
