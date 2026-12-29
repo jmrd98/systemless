@@ -58,7 +58,6 @@ hfsplus = "0.2.4"
 # Pure-Rust backend also supports browser archive loading.
 bzip2 = "0.6.1"
 base64 = "0.22"
-libc = "0.2"
 roxmltree = "0.21"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
@@ -76,6 +75,7 @@ pollster = { version = "0.4", optional = true }
 
 [features]
 default = ["gui", "jit"]
+serial-unix = ["dep:libc"]
 gui = [
     "winit",
     "wgpu-compute",
@@ -116,6 +116,8 @@ debug-server = ["debug"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2 = "0.9"
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.54", optional = true, features = [

@@ -265,19 +265,23 @@ impl SerialDriverState {
         match cs_code {
             2 => {
                 let state = &self.ports[reference.port];
-                let mut count = state.input.len() as u32;
-                #[cfg(unix)]
-                if let Some(file) = state.file.as_ref() {
+                let count = state.input.len() as u32;
+                #[cfg(all(unix, feature = "serial-unix"))]
+                let count = {
                     use std::os::unix::io::AsRawFd;
-                    let mut pending: libc::c_int = 0;
-                    // SAFETY: fd is owned by `file` and `pending` is valid.
-                    if unsafe {
-                        libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut pending)
-                    } == 0
-                    {
-                        count = count.saturating_add(pending.max(0) as u32);
+                    let mut count = count;
+                    if let Some(file) = state.file.as_ref() {
+                        let mut pending: libc::c_int = 0;
+                        // SAFETY: fd is owned by `file` and `pending` is valid.
+                        if unsafe {
+                            libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut pending)
+                        } == 0
+                        {
+                            count = count.saturating_add(pending.max(0) as u32);
+                        }
                     }
-                }
+                    count
+                };
                 cs_param[0..4].copy_from_slice(&count.to_be_bytes());
                 NO_ERR
             }
@@ -329,7 +333,7 @@ impl SerialDriverState {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "serial-unix"))]
 fn open_host_device(path: &PathBuf) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
@@ -352,9 +356,12 @@ fn open_host_device(path: &PathBuf) -> std::io::Result<File> {
     Ok(file)
 }
 
-#[cfg(not(unix))]
-fn open_host_device(path: &PathBuf) -> std::io::Result<File> {
-    std::fs::OpenOptions::new().read(true).write(true).open(path)
+#[cfg(not(all(unix, feature = "serial-unix")))]
+fn open_host_device(_path: &PathBuf) -> std::io::Result<File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Unix serial backend requires the serial-unix feature",
+    ))
 }
 
 impl super::dispatch::TrapDispatcher {

@@ -15405,7 +15405,7 @@ fn configured_serial_open_errors_return_open_err() {
     assert_eq!(bus.read_word(pb + 24), 0);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "serial-unix"))]
 fn open_test_pty() -> (std::fs::File, std::path::PathBuf) {
     use std::os::unix::io::FromRawFd;
     unsafe {
@@ -15427,7 +15427,7 @@ fn open_test_pty() -> (std::fs::File, std::path::PathBuf) {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "serial-unix"))]
 fn unix_serial_pty_round_trip() {
     use std::io::{Read, Write};
 
@@ -15461,7 +15461,7 @@ fn unix_serial_pty_round_trip() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "serial-unix"))]
 fn unix_serial_pty_async_read_completes_on_poll() {
     use std::io::Write;
 
@@ -15497,7 +15497,7 @@ fn unix_serial_pty_async_read_completes_on_poll() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "serial-unix"))]
 fn unix_serial_pty_getbuf_reports_host_input() {
     use std::io::Write;
 
