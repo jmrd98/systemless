@@ -15255,3 +15255,40 @@ fn serial_async_read_completes_once_on_peer_delivery() {
     assert_eq!(disp.serial_receive_input(&mut bus, 0, b"zz"), 0);
     assert!(disp.pending_file_completions.is_empty());
 }
+
+#[test]
+fn serial_killio_cancels_pending_read_once() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let pb = 0x350000u32;
+    let read_buf = bus.alloc(8);
+    let completion_addr = 0x360000u32;
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, completion_addr);
+    bus.write_word(pb + 16, SERIAL_IN_PROGRESS);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, read_buf);
+    bus.write_long(pb + 36, 4);
+    call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 1, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_long(pb + 40), 0);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: pb,
+            completion_addr,
+            result: -27,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    let status = serial_test_status(&mut disp, &mut cpu, &mut bus, input, 8, [0u8; 12]);
+    assert_eq!(status, SERIAL_NO_ERR);
+    assert_eq!(bus.read_byte(SERIAL_TEST_CS_PARAM + 2), 0, "rdPend clears");
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"abcd"), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}

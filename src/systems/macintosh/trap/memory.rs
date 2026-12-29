@@ -2654,9 +2654,11 @@ impl super::TrapDispatcher {
                     if let Some(reference) = self.serial_driver.ref_info(io_ref_num) {
                         let mut cs_param = [0u8; 12];
                         cs_param.copy_from_slice(&bus.read_bytes(pb + 28, 12));
-                        let result = self.serial_driver.control(
+                        let cs_code = bus.read_word(pb + 26);
+                        let result = self.serial_control(
+                            bus,
                             reference,
-                            bus.read_word(pb + 26),
+                            cs_code,
                             &mut cs_param,
                         );
                         bus.write_bytes(pb + 28, &cs_param);

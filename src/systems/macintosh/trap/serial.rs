@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::memory::MemoryBus;
 
 const NO_ERR: i16 = 0;
+const ABORT_ERR: i16 = -27;
 const CONTROL_ERR: i16 = -17;
 const STATUS_ERR: i16 = -18;
 const NOT_OPEN_ERR: i16 = -28;
@@ -220,6 +221,32 @@ impl SerialDriverState {
 }
 
 impl super::dispatch::TrapDispatcher {
+    pub(crate) fn serial_control(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+        reference: SerialRef,
+        cs_code: u16,
+        cs_param: &mut [u8; 12],
+    ) -> i16 {
+        let result = self.serial_driver.control(reference, cs_code, cs_param);
+        if result == NO_ERR && cs_code == 1 {
+            if let Some(pending) = self.serial_driver.ports[reference.port]
+                .pending_read
+                .take()
+            {
+                bus.write_long(pending.parameter_block + 40, 0);
+                self.pending_file_completions.push_back(
+                    crate::process_context::PendingFileCompletion {
+                        parameter_block: pending.parameter_block,
+                        completion_addr: pending.completion_addr,
+                        result: ABORT_ERR,
+                    },
+                );
+            }
+        }
+        result
+    }
+
     /// Feed bytes received from a serial peer into a channel and complete a
     /// pending read if one is waiting.
     pub(crate) fn serial_receive_input(
