@@ -7951,6 +7951,13 @@ impl FixtureRunner {
                 continue;
             }
 
+            // Serial host input is interrupt work, like File Manager async
+            // completions: poll configured devices before the foreground
+            // application can inspect pending serial parameter blocks.
+            if !sound_work_only && !self.callback_suspends_guest_clock() {
+                self.dispatcher.serial_poll_host_input(&mut self.bus);
+            }
+
             // File Manager async completions are interrupt work. Deliver a
             // completed request before the foreground application can inspect
             // or reuse its parameter block.
