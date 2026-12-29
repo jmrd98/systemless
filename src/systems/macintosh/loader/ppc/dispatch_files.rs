@@ -96,7 +96,10 @@ fn ppc_serial_pb_write(
         crate::trap::serial::SerialDriverState,
     >,
     reference: crate::trap::serial::SerialRef,
+    asynchronous: bool,
+    pending_file_completions: &mut VecDeque<(u32, u32)>,
 ) -> i16 {
+    let completion_addr = memory.read_u32_be(pb + 12).unwrap_or(0);
     let opened = serial_driver.with_ref(|driver| driver.output_open(reference.port));
     let result = if !opened {
         -28
@@ -118,8 +121,13 @@ fn ppc_serial_pb_write(
         }
     };
     let _ = memory.write_u16_be(pb + 16, result as u16);
-    let _ = memory.write_u32_be(pb + 12, 0);
-    result
+    if asynchronous {
+        pending_file_completions.push_back((pb, completion_addr));
+        0
+    } else {
+        let _ = memory.write_u32_be(pb + 12, 0);
+        result
+    }
 }
 
 pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Option<PpcImportAction> {
@@ -243,7 +251,14 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
                 .and_then(|p| memory.read_u16_be(p))
                 .and_then(|refnum| serial_driver.with_ref(|driver| driver.ref_info(refnum)))
             {
-                let result = ppc_serial_pb_write(pb, memory, serial_driver, reference);
+                let result = ppc_serial_pb_write(
+                    pb,
+                    memory,
+                    serial_driver,
+                    reference,
+                    binding.symbol_name == "PBWriteAsync",
+                    pending_file_completions,
+                );
                 return Some(PpcImportAction::Return(ppc_i16_result(result)));
             }
             Some(PpcImportAction::Return(ppc_i16_result(ppc_pb_write(

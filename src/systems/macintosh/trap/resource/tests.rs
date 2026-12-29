@@ -15259,6 +15259,33 @@ fn serial_pbwrite_delivers_bytes_to_peer() {
 }
 
 #[test]
+fn serial_async_pbwrite_completes_and_queues_callback() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let buffer = bus.alloc(5);
+    bus.write_bytes(buffer, b"hello");
+    let pb = SERIAL_TEST_PB;
+    let completion_addr = 0x360200u32;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, completion_addr);
+    bus.write_word(pb + 24, output as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, 5);
+
+    call_trap_word(&mut disp, 0xA403, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(pb + 40), 5);
+    let completion = disp.pending_file_completions.pop_front().unwrap();
+    assert_eq!(completion.parameter_block, pb);
+    assert_eq!(completion.completion_addr, completion_addr);
+    assert_eq!(completion.result, SERIAL_NO_ERR);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
 fn serial_async_read_completes_once_on_peer_delivery() {
     let (mut disp, mut cpu, mut bus) = setup();
     let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
