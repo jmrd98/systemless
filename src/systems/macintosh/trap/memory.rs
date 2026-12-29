@@ -2657,8 +2657,9 @@ impl super::TrapDispatcher {
                         let result = self.serial_driver.control(
                             reference,
                             bus.read_word(pb + 26),
-                            cs_param,
+                            &mut cs_param,
                         );
+                        bus.write_bytes(pb + 28, &cs_param);
                         bus.write_word(pb + 16, result as u16);
                         cpu.write_reg(Register::D0, result as i32 as u32);
                         return Some(Ok(()));

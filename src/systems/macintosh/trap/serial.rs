@@ -35,6 +35,7 @@ struct SerialPortState {
     configured: bool,
     output_open: bool,
     config_word: u16,
+    baud_rate: u16,
 }
 
 impl SerialDriverState {
@@ -77,7 +78,7 @@ impl SerialDriverState {
         &mut self,
         reference: SerialRef,
         cs_code: u16,
-        cs_param: [u8; 12],
+        cs_param: &mut [u8; 12],
     ) -> i16 {
         if !self.ports[reference.port].output_open {
             return NOT_OPEN_ERR;
@@ -94,8 +95,27 @@ impl SerialDriverState {
             9 => NO_ERR,
             10 | 11 | 12 | 14 | 16 | 17 | 18 | 19 | 20 | 27 | 28 | 30 | 31 => NO_ERR,
             115 | 230 | 0x4A46 | 0x6A66 => NO_ERR,
+            13 => {
+                let requested = u16::from_be_bytes([cs_param[0], cs_param[1]]);
+                let actual = Self::clamp_baud(requested);
+                cs_param[0..2].copy_from_slice(&actual.to_be_bytes());
+                self.ports[reference.port].baud_rate = actual;
+                NO_ERR
+            }
             _ => CONTROL_ERR,
         }
+    }
+
+    fn clamp_baud(requested: u16) -> u16 {
+        const RATES: [u16; 16] = [
+            50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200,
+            38400, 57600,
+        ];
+        RATES
+            .iter()
+            .copied()
+            .find(|&rate| requested <= rate)
+            .unwrap_or(57600)
     }
 
     fn valid_config(config: u16) -> bool {
