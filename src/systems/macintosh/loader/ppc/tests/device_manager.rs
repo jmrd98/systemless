@@ -140,9 +140,18 @@ fn pbclose_closes_serial_refnum() {
     let input_ref = loaded.memory.read_u16_be(input_ref_out).unwrap();
 
     let pending_pb = region + 0x100;
-    loaded.memory.write_u32_be(pending_pb + 12, region + 0x1c0).unwrap();
-    loaded.memory.write_u16_be(pending_pb + 24, input_ref).unwrap();
-    loaded.memory.write_u32_be(pending_pb + 32, region + 0x180).unwrap();
+    loaded
+        .memory
+        .write_u32_be(pending_pb + 12, region + 0x1c0)
+        .unwrap();
+    loaded
+        .memory
+        .write_u16_be(pending_pb + 24, input_ref)
+        .unwrap();
+    loaded
+        .memory
+        .write_u32_be(pending_pb + 32, region + 0x180)
+        .unwrap();
     loaded.memory.write_u32_be(pending_pb + 36, 4).unwrap();
     loaded.cpu.gpr[3] = pending_pb;
     run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
@@ -154,7 +163,10 @@ fn pbclose_closes_serial_refnum() {
     run_test_import(&mut loaded, PpcImportDispatcherTarget::PBClose);
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(PPC_NO_ERR as u16));
-    assert_eq!(loaded.memory.read_u16_be(pending_pb + 16), Some((-27i16) as u16));
+    assert_eq!(
+        loaded.memory.read_u16_be(pending_pb + 16),
+        Some((-27i16) as u16)
+    );
     assert_eq!(loaded.memory.read_u32_be(pending_pb + 40), Some(0));
 }
 
@@ -185,9 +197,18 @@ fn close_driver_releases_serial_refnum() {
     let input_ref = loaded.memory.read_u16_be(input_ref_out).unwrap();
 
     let pending_pb = region + 0x200;
-    loaded.memory.write_u32_be(pending_pb + 12, region + 0x380).unwrap();
-    loaded.memory.write_u16_be(pending_pb + 24, input_ref).unwrap();
-    loaded.memory.write_u32_be(pending_pb + 32, region + 0x300).unwrap();
+    loaded
+        .memory
+        .write_u32_be(pending_pb + 12, region + 0x380)
+        .unwrap();
+    loaded
+        .memory
+        .write_u16_be(pending_pb + 24, input_ref)
+        .unwrap();
+    loaded
+        .memory
+        .write_u32_be(pending_pb + 32, region + 0x300)
+        .unwrap();
     loaded.memory.write_u32_be(pending_pb + 36, 4).unwrap();
     loaded.cpu.gpr[3] = pending_pb;
     run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
@@ -199,7 +220,10 @@ fn close_driver_releases_serial_refnum() {
         PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::CloseDriver),
     );
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
-    assert_eq!(loaded.memory.read_u16_be(pending_pb + 16), Some((-27i16) as u16));
+    assert_eq!(
+        loaded.memory.read_u16_be(pending_pb + 16),
+        Some((-27i16) as u16)
+    );
     assert_eq!(loaded.memory.read_u32_be(pending_pb + 40), Some(0));
 
     loaded.cpu.gpr[3] = output_ref as u32;
@@ -290,7 +314,10 @@ fn pbread_and_pbwrite_use_configured_serial_channel() {
     let pb = region + 0x200;
     let write_buf = region + 0x300;
     for (index, byte) in b"hello".iter().enumerate() {
-        loaded.memory.write_u8(write_buf + index as u32, *byte).unwrap();
+        loaded
+            .memory
+            .write_u8(write_buf + index as u32, *byte)
+            .unwrap();
     }
     loaded.memory.write_u16_be(pb + 24, out_refnum).unwrap();
     loaded.memory.write_u32_be(pb + 32, write_buf).unwrap();

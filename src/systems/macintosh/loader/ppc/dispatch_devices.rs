@@ -12,8 +12,7 @@ pub(super) struct PpcDeviceDispatchContext<'a> {
     pub(super) display_gamma: &'a SharedProcessDisplayGamma,
     pub(super) toolbox_startup: &'a mut PpcToolboxStartupState,
     pub(super) sound: &'a mut PpcSoundState,
-    pub(super) serial_driver:
-        &'a SharedProcessValue<crate::trap::serial::SerialDriverState>,
+    pub(super) serial_driver: &'a SharedProcessValue<crate::trap::serial::SerialDriverState>,
     pub(super) next_file_ref_num: &'a mut i16,
 }
 
@@ -96,8 +95,7 @@ pub(super) fn dispatch_device_import(
             if let Some((port, side)) =
                 serial_driver.with_ref(|driver| driver.configured_name(&name))
             {
-                let open_result =
-                    serial_driver.with_mut(|driver| driver.open_channel(port, side));
+                let open_result = serial_driver.with_mut(|driver| driver.open_channel(port, side));
                 if open_result == PPC_NO_ERR {
                     let ref_num = *next_file_ref_num;
                     if let Some(next) = ref_num.checked_add(1) {
@@ -125,12 +123,9 @@ pub(super) fn dispatch_device_import(
             // the documented openErr response disables those optional paths.
             Some(PpcImportAction::Return(ppc_i16_result(PPC_OPEN_ERR)))
         }
-        PpcImportDispatcherTarget::SerialCompat(operation) => Some(ppc_serial_compat(
-            operation,
-            cpu,
-            memory,
-            serial_driver,
-        )),
+        PpcImportDispatcherTarget::SerialCompat(operation) => {
+            Some(ppc_serial_compat(operation, cpu, memory, serial_driver))
+        }
         PpcImportDispatcherTarget::Status => {
             // No legacy device drivers are installed. A status request for a
             // driver that failed OpenDriver must report the absent unit.
@@ -167,18 +162,15 @@ pub(super) fn dispatch_device_import(
             if let Some(reference) = pb
                 .checked_add(24)
                 .and_then(|p| memory.read_u16_be(p))
-                .and_then(|refnum| {
-                    serial_driver.with_ref(|driver| driver.ref_info(refnum))
-                })
+                .and_then(|refnum| serial_driver.with_ref(|driver| driver.ref_info(refnum)))
             {
                 let cs_code = memory.read_u16_be(pb + 26).unwrap_or(0);
                 let mut cs_param = [0u8; 12];
                 for (index, byte) in cs_param.iter_mut().enumerate() {
                     *byte = memory.read_u8(pb + 28 + index as u32).unwrap_or(0);
                 }
-                let result = serial_driver.with_mut(|driver| {
-                    driver.control(reference, cs_code, &mut cs_param)
-                });
+                let result = serial_driver
+                    .with_mut(|driver| driver.control(reference, cs_code, &mut cs_param));
                 for (index, byte) in cs_param.iter().enumerate() {
                     let _ = memory.write_u8(pb + 28 + index as u32, *byte);
                 }
@@ -199,9 +191,7 @@ pub(super) fn dispatch_device_import(
             if let Some(reference) = pb
                 .checked_add(24)
                 .and_then(|p| memory.read_u16_be(p))
-                .and_then(|refnum| {
-                    serial_driver.with_ref(|driver| driver.ref_info(refnum))
-                })
+                .and_then(|refnum| serial_driver.with_ref(|driver| driver.ref_info(refnum)))
             {
                 let cs_code = memory.read_u16_be(pb + 26).unwrap_or(0);
                 let mut cs_param = [0u8; 12];
@@ -216,10 +206,7 @@ pub(super) fn dispatch_device_import(
                 let _ = memory.write_u16_be(pb + 16, result as u16);
                 return Some(PpcImportAction::Return(ppc_i16_result(result)));
             }
-            Some(PpcImportAction::Return(ppc_i16_result(ppc_pb_status(
-                cpu,
-                memory,
-            ))))
+            Some(PpcImportAction::Return(ppc_i16_result(ppc_pb_status(cpu, memory))))
         }
         _ => None,
     }
@@ -272,16 +259,14 @@ fn ppc_serial_compat(
         PpcSerialOperation::SerReset => {
             let mut param = [0u8; 12];
             param[0..2].copy_from_slice(&(cpu.gpr[4] as u16).to_be_bytes());
-            let result =
-                serial_driver.with_mut(|driver| driver.control(reference, 8, &mut param));
+            let result = serial_driver.with_mut(|driver| driver.control(reference, 8, &mut param));
             PpcImportAction::Return(ppc_i16_result(result))
         }
         PpcSerialOperation::SerSetBuf => {
             let mut param = [0u8; 12];
             param[0..4].copy_from_slice(&cpu.gpr[4].to_be_bytes());
             param[4..6].copy_from_slice(&(cpu.gpr[5] as u16).to_be_bytes());
-            let result =
-                serial_driver.with_mut(|driver| driver.control(reference, 9, &mut param));
+            let result = serial_driver.with_mut(|driver| driver.control(reference, 9, &mut param));
             PpcImportAction::Return(ppc_i16_result(result))
         }
         PpcSerialOperation::SerHShake => {
@@ -290,8 +275,7 @@ fn ppc_serial_compat(
             for (index, byte) in param.iter_mut().take(8).enumerate() {
                 *byte = memory.read_u8(pointer + index as u32).unwrap_or(0);
             }
-            let result =
-                serial_driver.with_mut(|driver| driver.control(reference, 10, &mut param));
+            let result = serial_driver.with_mut(|driver| driver.control(reference, 10, &mut param));
             PpcImportAction::Return(ppc_i16_result(result))
         }
         PpcSerialOperation::SerSetBrk | PpcSerialOperation::SerClrBrk => {
@@ -307,8 +291,7 @@ fn ppc_serial_compat(
         }
         PpcSerialOperation::SerGetBuf => {
             let mut param = [0u8; 12];
-            let result =
-                serial_driver.with_mut(|driver| driver.status(reference, 2, &mut param));
+            let result = serial_driver.with_mut(|driver| driver.status(reference, 2, &mut param));
             if result == 0 {
                 PpcImportAction::Return(u32::from_be_bytes([
                     param[0], param[1], param[2], param[3],
@@ -320,8 +303,7 @@ fn ppc_serial_compat(
         PpcSerialOperation::SerStatus => {
             let pointer = cpu.gpr[4];
             let mut param = [0u8; 12];
-            let result =
-                serial_driver.with_mut(|driver| driver.status(reference, 8, &mut param));
+            let result = serial_driver.with_mut(|driver| driver.status(reference, 8, &mut param));
             if result == 0 {
                 for (index, byte) in param.iter().take(8).enumerate() {
                     let _ = memory.write_u8(pointer + index as u32, *byte);

@@ -159,7 +159,9 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
                 .checked_add(24)
                 .and_then(|address| memory.read_u16_be(address))
                 .and_then(|refnum| {
-                    serial_driver.with_ref(|driver| driver.ref_info(refnum).map(|reference| (refnum, reference)))
+                    serial_driver.with_ref(|driver| {
+                        driver.ref_info(refnum).map(|reference| (refnum, reference))
+                    })
                 })
             {
                 let pending_pb = if reference.side == crate::trap::serial::SerialSide::Output {
