@@ -53,6 +53,7 @@ pub(crate) struct PpcDispatchContext<'a> {
     pub(crate) writable_refnums: &'a mut HashSet<u16>,
     pub(crate) serial_driver:
         &'a SharedProcessValue<crate::trap::serial::SerialDriverState>,
+    pub(crate) pending_file_completions: &'a mut VecDeque<(u32, u32)>,
     pub(crate) vfs_files: &'a mut ProcessVfsFileRecords,
     pub(crate) vfs_metadata: crate::process_context::NativeCatalogMetadata<'a>,
     pub(crate) stdio_streams: &'a mut HashMap<u32, PpcStdioStreamRecord>,
@@ -311,6 +312,7 @@ pub(crate) fn dispatch_supported_import(
         files,
         writable_refnums,
         serial_driver,
+        pending_file_completions,
         vfs_files,
         vfs_metadata,
         stdio_streams,
@@ -1190,6 +1192,7 @@ pub(crate) fn dispatch_supported_import(
                 vfs_resources,
                 next_file_ref_num,
                 serial_driver,
+                pending_file_completions,
                 current_resource_refnum,
                 last_resource_error,
                 default_dir_id,
@@ -1754,6 +1757,7 @@ pub(crate) fn dispatch_supported_import(
                 sound,
                 serial_driver,
                 next_file_ref_num,
+                pending_file_completions,
             })
         }
         PpcImportDispatcherTarget::Gestalt | PpcImportDispatcherTarget::NewGestaltValue

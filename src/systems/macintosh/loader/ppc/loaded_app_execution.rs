@@ -2429,6 +2429,7 @@ impl PpcLoadedApp {
                                             files,
                                             writable_refnums,
                                             serial_driver: &*serial_driver,
+                                            pending_file_completions,
                                             vfs_files,
                                             vfs_metadata: crate::process_context::NativeCatalogMetadata {
                                                 entries: classic_vfs_metadata,

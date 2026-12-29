@@ -23,6 +23,7 @@ pub(super) struct PpcFileDispatchContext<'a> {
     pub(super) next_file_ref_num: &'a mut i16,
     pub(super) serial_driver:
         &'a crate::process_context::SharedProcessValue<crate::trap::serial::SerialDriverState>,
+    pub(super) pending_file_completions: &'a mut VecDeque<(u32, u32)>,
     pub(super) current_resource_refnum: &'a mut i16,
     pub(super) last_resource_error: &'a mut i16,
     pub(super) default_dir_id: u32,
@@ -131,6 +132,7 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
         vfs_resources,
         next_file_ref_num,
         serial_driver,
+        pending_file_completions,
         current_resource_refnum,
         last_resource_error,
         default_dir_id,
@@ -174,9 +176,10 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
                 } else {
                     -28
                 };
-                if let Some(pending_pb) = pending_pb {
+                if let Some((pending_pb, completion)) = pending_pb {
                     let _ = memory.write_u16_be(pending_pb + 16, (-27i16) as u16);
                     let _ = memory.write_u32_be(pending_pb + 40, 0);
+                    pending_file_completions.push_back((pending_pb, completion));
                 }
                 let _ = memory.write_u16_be(pb + 16, result as u16);
                 let _ = memory.write_u32_be(pb + 12, 0);

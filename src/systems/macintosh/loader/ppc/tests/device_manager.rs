@@ -168,6 +168,11 @@ fn pbclose_closes_serial_refnum() {
         Some((-27i16) as u16)
     );
     assert_eq!(loaded.memory.read_u32_be(pending_pb + 40), Some(0));
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((pending_pb, region + 0x1c0))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
 }
 
 #[test]
@@ -225,6 +230,11 @@ fn close_driver_releases_serial_refnum() {
         Some((-27i16) as u16)
     );
     assert_eq!(loaded.memory.read_u32_be(pending_pb + 40), Some(0));
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((pending_pb, region + 0x380))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
 
     loaded.cpu.gpr[3] = output_ref as u32;
     run_test_import(
@@ -401,6 +411,11 @@ fn killio_aborts_pending_ppc_serial_read() {
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some((-27i16) as u16));
     assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(0));
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((pb, region + 0x300))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
 
     loaded.memory.write_u16_be(pb + 24, in_refnum).unwrap();
     loaded.memory.write_u16_be(pb + 26, 8).unwrap();

@@ -14,6 +14,7 @@ pub(super) struct PpcDeviceDispatchContext<'a> {
     pub(super) sound: &'a mut PpcSoundState,
     pub(super) serial_driver: &'a SharedProcessValue<crate::trap::serial::SerialDriverState>,
     pub(super) next_file_ref_num: &'a mut i16,
+    pub(super) pending_file_completions: &'a mut VecDeque<(u32, u32)>,
 }
 
 pub(super) fn dispatch_device_import(
@@ -30,6 +31,7 @@ pub(super) fn dispatch_device_import(
         sound,
         serial_driver,
         next_file_ref_num,
+        pending_file_completions,
     } = context;
 
     match binding.dispatcher_target {
@@ -124,7 +126,13 @@ pub(super) fn dispatch_device_import(
             Some(PpcImportAction::Return(ppc_i16_result(PPC_OPEN_ERR)))
         }
         PpcImportDispatcherTarget::SerialCompat(operation) => {
-            Some(ppc_serial_compat(operation, cpu, memory, serial_driver))
+            Some(ppc_serial_compat(
+                operation,
+                cpu,
+                memory,
+                serial_driver,
+                pending_file_completions,
+            ))
         }
         PpcImportDispatcherTarget::Status => {
             // No legacy device drivers are installed. A status request for a
@@ -217,6 +225,7 @@ fn ppc_serial_compat(
     cpu: &PpcCpu,
     memory: &mut PpcSectionMem,
     serial_driver: &SharedProcessValue<crate::trap::serial::SerialDriverState>,
+    pending_file_completions: &mut VecDeque<(u32, u32)>,
 ) -> PpcImportAction {
     const NOT_OPEN_ERR: i16 = -28;
     let refnum = cpu.gpr[3] as u16;
@@ -233,9 +242,10 @@ fn ppc_serial_compat(
                 };
                 (driver.close_ref(refnum), pending_pb)
             });
-            if let Some(pb) = pending_pb {
+            if let Some((pb, completion)) = pending_pb {
                 let _ = memory.write_u16_be(pb + 16, (-27i16) as u16);
                 let _ = memory.write_u32_be(pb + 40, 0);
+                pending_file_completions.push_back((pb, completion));
             }
             PpcImportAction::Return(ppc_i16_result(if closed { 0 } else { NOT_OPEN_ERR }))
         }
@@ -250,9 +260,10 @@ fn ppc_serial_compat(
                 };
                 (result, pending_pb)
             });
-            if let Some(pb) = pending_pb {
+            if let Some((pb, completion)) = pending_pb {
                 let _ = memory.write_u16_be(pb + 16, (-27i16) as u16);
                 let _ = memory.write_u32_be(pb + 40, 0);
+                pending_file_completions.push_back((pb, completion));
             }
             PpcImportAction::Return(ppc_i16_result(result))
         }
