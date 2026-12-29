@@ -132,6 +132,10 @@ impl SerialDriverState {
                 cs_param[0..8].copy_from_slice(&status);
                 NO_ERR
             }
+            9 => {
+                cs_param[0] = 9; // Second-generation SerialDMA driver version
+                NO_ERR
+            }
             _ => STATUS_ERR,
         }
     }
