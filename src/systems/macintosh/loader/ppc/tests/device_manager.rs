@@ -303,6 +303,13 @@ fn async_pbread_waits_for_serial_input() {
 
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
+
+    loaded.memory.write_u16_be(pb + 24, refnum).unwrap();
+    loaded.memory.write_u16_be(pb + 26, 8).unwrap();
+    loaded.cpu.gpr[3] = pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBStatus);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u8(pb + 30), Some(1), "rdPend is set");
 }
 
 #[test]
