@@ -163,6 +163,77 @@ fn pbcontrol_and_pbstatus_use_configured_serial_channel() {
 }
 
 #[test]
+fn pbread_and_pbwrite_use_configured_serial_channel() {
+    let pef = synthetic_pef_with_import(b"OpenDriver");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.enable_for_test());
+    let region = PPC_DATA_BASE + 0x3000;
+    loaded.memory.add_region(region, vec![0; 0x600]);
+
+    let out_name = region;
+    let out_ref = region + 0x40;
+    write_ppc_pstring(&mut loaded.memory, out_name, b".AOut");
+    loaded.cpu.gpr[3] = out_name;
+    loaded.cpu.gpr[4] = out_ref;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    let out_refnum = loaded.memory.read_u16_be(out_ref).unwrap();
+
+    let in_name = region + 0x100;
+    let in_ref = region + 0x140;
+    write_ppc_pstring(&mut loaded.memory, in_name, b".AIn");
+    loaded.cpu.gpr[3] = in_name;
+    loaded.cpu.gpr[4] = in_ref;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    let in_refnum = loaded.memory.read_u16_be(in_ref).unwrap();
+
+    let pb = region + 0x200;
+    let write_buf = region + 0x300;
+    for (index, byte) in b"hello".iter().enumerate() {
+        loaded.memory.write_u8(write_buf + index as u32, *byte).unwrap();
+    }
+    loaded.memory.write_u16_be(pb + 24, out_refnum).unwrap();
+    loaded.memory.write_u32_be(pb + 32, write_buf).unwrap();
+    loaded.memory.write_u32_be(pb + 36, 5).unwrap();
+    loaded.cpu.gpr[3] = pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBWrite);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(0));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(5));
+    assert_eq!(
+        loaded
+            .process_file_system
+            .serial_driver
+            .with_ref(|driver| driver.output_bytes(0).to_vec()),
+        b"hello"
+    );
+
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.push_input(0, b"world"));
+    let read_buf = region + 0x380;
+    loaded.memory.write_u16_be(pb + 24, in_refnum).unwrap();
+    loaded.memory.write_u32_be(pb + 32, read_buf).unwrap();
+    loaded.memory.write_u32_be(pb + 36, 5).unwrap();
+    loaded.cpu.gpr[3] = pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(0));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(5));
+    for (index, expected) in b"world".iter().enumerate() {
+        assert_eq!(
+            loaded.memory.read_u8(read_buf + index as u32),
+            Some(*expected)
+        );
+    }
+}
+
+#[test]
 fn import_bindings_classify_printing_imports() {
     for (symbol, operation) in [
         ("PrClose", PpcPrintingCompatibilityOperation::PrClose),

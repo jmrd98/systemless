@@ -21,6 +21,8 @@ pub(super) struct PpcFileDispatchContext<'a> {
     pub(super) resource_files: &'a mut Vec<PpcResourceFileRecord>,
     pub(super) vfs_resources: &'a mut ProcessVfsResourceRecords,
     pub(super) next_file_ref_num: &'a mut i16,
+    pub(super) serial_driver:
+        &'a crate::process_context::SharedProcessValue<crate::trap::serial::SerialDriverState>,
     pub(super) current_resource_refnum: &'a mut i16,
     pub(super) last_resource_error: &'a mut i16,
     pub(super) default_dir_id: u32,
@@ -29,6 +31,69 @@ pub(super) struct PpcFileDispatchContext<'a> {
     pub(super) working_directories: &'a mut HashMap<i16, ProcessWorkingDirectory>,
     pub(super) next_working_directory_ref_num: &'a mut i16,
     pub(super) application_working_directory_ref_num: &'a mut i16,
+}
+
+fn ppc_serial_pb_read(
+    pb: u32,
+    memory: &mut PpcSectionMem,
+    serial_driver: &crate::process_context::SharedProcessValue<
+        crate::trap::serial::SerialDriverState,
+    >,
+    reference: crate::trap::serial::SerialRef,
+) -> i16 {
+    let opened = serial_driver.with_ref(|driver| driver.output_open(reference.port));
+    let result = if !opened {
+        -28
+    } else {
+        let buffer = memory.read_u32_be(pb + 32).unwrap_or(0);
+        let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
+        let bytes = serial_driver.with_mut(|driver| driver.take_input(reference.port, request));
+        if bytes.is_empty() {
+            -58
+        } else {
+            for (index, byte) in bytes.iter().enumerate() {
+                let _ = memory.write_u8(buffer + index as u32, *byte);
+            }
+            let _ = memory.write_u32_be(pb + 40, bytes.len() as u32);
+            0
+        }
+    };
+    let _ = memory.write_u16_be(pb + 16, result as u16);
+    let _ = memory.write_u32_be(pb + 12, 0);
+    result
+}
+
+fn ppc_serial_pb_write(
+    pb: u32,
+    memory: &mut PpcSectionMem,
+    serial_driver: &crate::process_context::SharedProcessValue<
+        crate::trap::serial::SerialDriverState,
+    >,
+    reference: crate::trap::serial::SerialRef,
+) -> i16 {
+    let opened = serial_driver.with_ref(|driver| driver.output_open(reference.port));
+    let result = if !opened {
+        -28
+    } else {
+        let buffer = memory.read_u32_be(pb + 32).unwrap_or(0);
+        let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
+        let bytes: Vec<u8> = (0..request)
+            .filter_map(|index| memory.read_u8(buffer + index as u32))
+            .collect();
+        match serial_driver.with_mut(|driver| driver.write_output(reference.port, &bytes)) {
+            Ok(written) => {
+                let _ = memory.write_u32_be(pb + 40, written as u32);
+                0
+            }
+            Err(err) => {
+                let _ = memory.write_u32_be(pb + 40, 0);
+                err
+            }
+        }
+    };
+    let _ = memory.write_u16_be(pb + 16, result as u16);
+    let _ = memory.write_u32_be(pb + 12, 0);
+    result
 }
 
 pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Option<PpcImportAction> {
@@ -52,6 +117,7 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
         resource_files,
         vfs_resources,
         next_file_ref_num,
+        serial_driver,
         current_resource_refnum,
         last_resource_error,
         default_dir_id,
@@ -93,6 +159,14 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
         ))),
         PpcImportDispatcherTarget::PBRead => {
             let pb = cpu.gpr[3];
+            if let Some(reference) = pb
+                .checked_add(24)
+                .and_then(|p| memory.read_u16_be(p))
+                .and_then(|refnum| serial_driver.with_ref(|driver| driver.ref_info(refnum)))
+            {
+                let result = ppc_serial_pb_read(pb, memory, serial_driver, reference);
+                return Some(PpcImportAction::Return(ppc_i16_result(result)));
+            }
             let result = ppc_pb_read(cpu, memory, files, vfs_files);
             if std::env::var_os("SYSTEMLESS_PPC_FILE_TRACE").is_some() {
                 eprintln!(
@@ -113,9 +187,26 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
         PpcImportDispatcherTarget::FSWrite => Some(PpcImportAction::Return(ppc_i16_result(
             ppc_fs_write(cpu, memory, files, writable_refnums, vfs_files, vfs_directories, vfs_volumes),
         ))),
-        PpcImportDispatcherTarget::PBWrite => Some(PpcImportAction::Return(ppc_i16_result(
-            ppc_pb_write(cpu, memory, files, writable_refnums, vfs_files, vfs_directories, vfs_volumes),
-        ))),
+        PpcImportDispatcherTarget::PBWrite => {
+            let pb = cpu.gpr[3];
+            if let Some(reference) = pb
+                .checked_add(24)
+                .and_then(|p| memory.read_u16_be(p))
+                .and_then(|refnum| serial_driver.with_ref(|driver| driver.ref_info(refnum)))
+            {
+                let result = ppc_serial_pb_write(pb, memory, serial_driver, reference);
+                return Some(PpcImportAction::Return(ppc_i16_result(result)));
+            }
+            Some(PpcImportAction::Return(ppc_i16_result(ppc_pb_write(
+                cpu,
+                memory,
+                files,
+                writable_refnums,
+                vfs_files,
+                vfs_directories,
+                vfs_volumes,
+            ))))
+        }
         PpcImportDispatcherTarget::GetEOF => Some(PpcImportAction::Return(ppc_i16_result(
             ppc_get_eof(cpu, memory, files, vfs_files),
         ))),

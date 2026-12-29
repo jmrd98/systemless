@@ -1189,6 +1189,7 @@ pub(crate) fn dispatch_supported_import(
                 resource_files,
                 vfs_resources,
                 next_file_ref_num,
+                serial_driver,
                 current_resource_refnum,
                 last_resource_error,
                 default_dir_id,

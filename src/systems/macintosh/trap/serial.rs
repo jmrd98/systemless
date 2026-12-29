@@ -183,6 +183,10 @@ impl SerialDriverState {
         }
     }
 
+    pub(crate) fn push_input(&mut self, port: usize, bytes: &[u8]) {
+        self.ports[port].input.extend(bytes);
+    }
+
     pub(crate) fn take_input(&mut self, port: usize, max: usize) -> Vec<u8> {
         let state = &mut self.ports[port];
         if !state.input.is_empty() {
