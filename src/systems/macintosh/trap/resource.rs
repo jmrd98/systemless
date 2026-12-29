@@ -4178,15 +4178,26 @@ impl super::TrapDispatcher {
                     eprintln!("[TRAP] PBOpen -> refnum={} vfs=\"{}\"", refnum, vfs_name);
                 } else if Self::is_available_synthetic_driver_name(&filename) {
                     if let Some((port, side)) = self.serial_driver.configured_name(&filename) {
-                        let refnum = self.allocate_process_file_refnum();
-                        self.serial_driver.open_ref(refnum, port, side);
-                        bus.write_word(pb + 24, refnum);
-                        bus.write_word(pb + 16, 0);
-                        cpu.write_reg(Register::D0, 0);
-                        eprintln!(
-                            "[TRAP] PBOpen -> serial driver refnum={} name=\"{}\"",
-                            refnum, filename
-                        );
+                        let open_result = self.serial_driver.open_channel(port, side);
+                        if open_result != 0 {
+                            bus.write_word(pb + 24, 0);
+                            bus.write_word(pb + 16, open_result as u16);
+                            cpu.write_reg(Register::D0, open_result as i32 as u32);
+                            eprintln!(
+                                "[TRAP] PBOpen -> serial driver openErr name=\"{}\"",
+                                filename
+                            );
+                        } else {
+                            let refnum = self.allocate_process_file_refnum();
+                            self.serial_driver.open_ref(refnum, port, side);
+                            bus.write_word(pb + 24, refnum);
+                            bus.write_word(pb + 16, 0);
+                            cpu.write_reg(Register::D0, 0);
+                            eprintln!(
+                                "[TRAP] PBOpen -> serial driver refnum={} name=\"{}\"",
+                                refnum, filename
+                            );
+                        }
                     } else {
                         let refnum = self.allocate_process_file_refnum();
                         self.synthetic_drivers.insert(refnum, filename.clone());

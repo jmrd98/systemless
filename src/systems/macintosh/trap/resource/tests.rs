@@ -15387,3 +15387,20 @@ fn serial_channels_a_and_b_are_independent() {
     assert_eq!(serial_test_status(&mut disp, &mut cpu, &mut bus, a_in, 2, [0u8; 12]), 0);
     assert_eq!(bus.read_long(SERIAL_TEST_CS_PARAM), 0);
 }
+
+#[test]
+fn configured_serial_open_errors_return_open_err() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, std::path::PathBuf::from("/nonexistent/serial-device"));
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    setup_param_block(&mut bus, &mut cpu, pb, b".AOut");
+    bus.write_word(pb + 16, 0x7FFF);
+    bus.write_word(pb + 24, 0x7777);
+
+    call(&mut disp, false, 0x00, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(cpu.read_reg(Register::D0) as i32, -23);
+    assert_eq!(bus.read_word(pb + 16) as i16, -23);
+    assert_eq!(bus.read_word(pb + 24), 0);
+}

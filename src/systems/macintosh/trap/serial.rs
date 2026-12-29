@@ -6,12 +6,15 @@
 //! synthetic-driver behavior until a runtime backend is installed.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::path::PathBuf;
 
 use crate::memory::MemoryBus;
 
 const NO_ERR: i16 = 0;
 const ABORT_ERR: i16 = -27;
 const CONTROL_ERR: i16 = -17;
+const OPEN_ERR: i16 = -23;
 const STATUS_ERR: i16 = -18;
 const NOT_OPEN_ERR: i16 = -28;
 const PARAM_ERR: i16 = -50;
@@ -37,6 +40,8 @@ pub(crate) struct SerialDriverState {
 #[derive(Debug, Default)]
 struct SerialPortState {
     configured: bool,
+    device_path: Option<PathBuf>,
+    file: Option<File>,
     output_open: bool,
     config_word: u16,
     baud_rate: u16,
@@ -75,10 +80,35 @@ impl SerialDriverState {
         self.ports[port].configured.then_some((port, side))
     }
 
-    pub(crate) fn open_ref(&mut self, refnum: u16, port: usize, side: SerialSide) {
-        if side == SerialSide::Output {
-            self.ports[port].output_open = true;
+    pub(crate) fn configure_port_path(&mut self, port: usize, path: PathBuf) {
+        let state = &mut self.ports[port];
+        state.configured = true;
+        state.device_path = Some(path);
+        state.file = None;
+        state.output_open = false;
+    }
+
+    pub(crate) fn open_channel(&mut self, port: usize, side: SerialSide) -> i16 {
+        if side != SerialSide::Output {
+            return NO_ERR;
         }
+        if self.ports[port].output_open {
+            return NO_ERR;
+        }
+        if let Some(path) = &self.ports[port].device_path {
+            if path.to_string_lossy().starts_with('|') {
+                return OPEN_ERR;
+            }
+            match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => self.ports[port].file = Some(file),
+                Err(_) => return OPEN_ERR,
+            }
+        }
+        self.ports[port].output_open = true;
+        NO_ERR
+    }
+
+    pub(crate) fn open_ref(&mut self, refnum: u16, port: usize, side: SerialSide) {
         self.refs.insert(refnum, SerialRef { port, side });
     }
 
@@ -138,6 +168,7 @@ impl SerialDriverState {
         if reference.side == SerialSide::Output {
             let port = &mut self.ports[reference.port];
             port.output_open = false;
+            port.file = None;
             port.input.clear();
             port.pending_read = None;
         }
@@ -234,6 +265,10 @@ impl SerialDriverState {
 }
 
 impl super::dispatch::TrapDispatcher {
+    pub(crate) fn configure_serial_port_path(&mut self, port: usize, path: PathBuf) {
+        self.serial_driver.configure_port_path(port, path);
+    }
+
     pub(crate) fn serial_control(
         &mut self,
         bus: &mut crate::memory::MacMemoryBus,
