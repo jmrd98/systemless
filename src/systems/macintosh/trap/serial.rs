@@ -260,6 +260,28 @@ impl SerialDriverState {
             .map(|pending| pending.parameter_block)
     }
 
+    pub(crate) fn deliver_input_to_pending_read(
+        &mut self,
+        port: usize,
+        bytes: &[u8],
+    ) -> Option<(u32, u32, u32, Vec<u8>)> {
+        let state = &mut self.ports[port];
+        state.input.extend(bytes);
+        let pending = state.pending_read.as_ref()?;
+        let count = pending.count.min(state.input.len());
+        if count == 0 {
+            return None;
+        }
+        let pending = state.pending_read.take().expect("pending read was checked");
+        let data = state.input.drain(..count).collect();
+        Some((
+            pending.parameter_block,
+            pending.buffer,
+            pending.completion_addr,
+            data,
+        ))
+    }
+
     pub(crate) fn status(
         &mut self,
         reference: SerialRef,

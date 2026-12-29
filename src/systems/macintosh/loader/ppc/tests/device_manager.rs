@@ -412,7 +412,7 @@ fn killio_aborts_pending_ppc_serial_read() {
 
 #[test]
 fn async_pbread_waits_for_serial_input() {
-    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"OpenDriver")).unwrap();
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PBReadAsync")).unwrap();
     loaded
         .process_file_system
         .serial_driver
@@ -447,13 +447,47 @@ fn async_pbread_waits_for_serial_input() {
 
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
     assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
+    assert!(
+        loaded.pending_file_completions.is_empty(),
+        "a pending serial read must not queue an immediate completion callback"
+    );
 
-    loaded.memory.write_u16_be(pb + 24, refnum).unwrap();
-    loaded.memory.write_u16_be(pb + 26, 8).unwrap();
-    loaded.cpu.gpr[3] = pb;
+    let status_pb = region + 0x380;
+    loaded.memory.write_u16_be(status_pb + 24, refnum).unwrap();
+    loaded.memory.write_u16_be(status_pb + 26, 8).unwrap();
+    loaded.cpu.gpr[3] = status_pb;
     run_test_import(&mut loaded, PpcImportDispatcherTarget::PBStatus);
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
-    assert_eq!(loaded.memory.read_u8(pb + 30), Some(1), "rdPend is set");
+    assert_eq!(
+        loaded.memory.read_u8(status_pb + 30),
+        Some(1),
+        "rdPend is set"
+    );
+    assert_eq!(loaded.serial_receive_input(0, b"data"), 4);
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(PPC_NO_ERR as u16));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(4));
+    assert_eq!(
+        ppc_memory_read_bytes(&mut loaded.memory, region + 0x200, 4),
+        Some(b"data".to_vec())
+    );
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((pb, region + 0x300))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+
+    assert_eq!(loaded.serial_receive_input(0, b"extra"), 0);
+    assert!(loaded.pending_file_completions.is_empty());
+    loaded.memory.write_u16_be(status_pb + 24, refnum).unwrap();
+    loaded.memory.write_u16_be(status_pb + 26, 8).unwrap();
+    loaded.cpu.gpr[3] = status_pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBStatus);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(
+        loaded.memory.read_u8(status_pb + 30),
+        Some(0),
+        "rdPend clears"
+    );
 }
 
 #[test]

@@ -11,6 +11,26 @@ use super::*;
 const PPC_TIMER_MAX_FIRINGS_PER_TICK: u32 = 64;
 
 impl PpcLoadedApp {
+    pub(crate) fn serial_receive_input(&mut self, port: usize, bytes: &[u8]) -> usize {
+        let completed = self
+            .process_file_system
+            .serial_driver
+            .with_mut(|driver| driver.deliver_input_to_pending_read(port, bytes));
+        let Some((parameter_block, buffer, completion, data)) = completed else {
+            return 0;
+        };
+        for (offset, byte) in data.iter().copied().enumerate() {
+            let _ = self.memory.write_u8(buffer + offset as u32, byte);
+        }
+        let _ = self
+            .memory
+            .write_u32_be(parameter_block + 40, data.len() as u32);
+        let _ = self.memory.write_u16_be(parameter_block + 16, 0);
+        self.pending_file_completions
+            .push_back((parameter_block, completion));
+        data.len()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_sound_completion_callback_with_process_services(
         &mut self,

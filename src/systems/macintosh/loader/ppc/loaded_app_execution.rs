@@ -2622,13 +2622,13 @@ impl PpcLoadedApp {
                         let action = if matches!(
                             binding.library_name.as_str(),
                             "InterfaceLib" | "CarbonLib"
-                        )
-                            && binding.symbol_name == "PBReadAsync"
+                        ) && binding.symbol_name == "PBReadAsync"
                             && matches!(action, PpcImportAction::Return(_))
                         {
                             let parameter_block = cpu.gpr[3];
                             let completion = memory.read_u32_be(parameter_block + 12).unwrap_or(0);
-                            if completion != 0 {
+                            let io_result = memory.read_u16_be(parameter_block + 16);
+                            if completion != 0 && io_result != Some(1) {
                                 pending_file_completions.push_back((parameter_block, completion));
                                 PpcImportAction::Return(0)
                             } else {
