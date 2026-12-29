@@ -154,6 +154,21 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
             ))))
         }
         PpcImportDispatcherTarget::PBClose => {
+            let pb = cpu.gpr[3];
+            if let Some(refnum) = pb
+                .checked_add(24)
+                .and_then(|address| memory.read_u16_be(address))
+                .filter(|refnum| serial_driver.with_ref(|driver| driver.ref_info(*refnum).is_some()))
+            {
+                let result = if serial_driver.with_mut(|driver| driver.close_ref(refnum)) {
+                    PPC_NO_ERR
+                } else {
+                    -28
+                };
+                let _ = memory.write_u16_be(pb + 16, result as u16);
+                let _ = memory.write_u32_be(pb + 12, 0);
+                return Some(PpcImportAction::Return(ppc_i16_result(result)));
+            }
             Some(PpcImportAction::Return(ppc_i16_result(ppc_pb_close(
                 cpu,
                 memory,
