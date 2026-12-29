@@ -3,6 +3,19 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PpcSerialOperation {
+    CloseDriver,
+    KillIO,
+    SerReset,
+    SerSetBuf,
+    SerHShake,
+    SerSetBrk,
+    SerClrBrk,
+    SerGetBuf,
+    SerStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PpcImportDispatcherTarget {
     USBGetDeviceDescriptor,
     USBInstallDeviceNotification,
@@ -570,6 +583,7 @@ pub enum PpcImportDispatcherTarget {
     AutoSleepControl,
     IsAutoSlpControlDisabled,
     OpenDriver,
+    SerialCompat(PpcSerialOperation),
     Status,
     Control,
     PBControl,
@@ -4166,8 +4180,29 @@ pub(crate) fn dispatcher_target_for_import(
             PpcImportDispatcherTarget::IsAutoSlpControlDisabled
         }
         ("InterfaceLib", "OpenDriver") => PpcImportDispatcherTarget::OpenDriver,
-        ("InterfaceLib", "CloseDriver" | "KillIO" | "SerReset" | "SerSetBuf" | "SerGetBuf") => {
-            PpcImportDispatcherTarget::ToolboxCompat(PpcToolboxCompatOperation::UnopenedDriver)
+        ("InterfaceLib", "CloseDriver") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::CloseDriver)
+        }
+        ("InterfaceLib", "KillIO") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::KillIO)
+        }
+        ("InterfaceLib", "SerReset") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerReset)
+        }
+        ("InterfaceLib", "SerSetBuf") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerSetBuf)
+        }
+        ("InterfaceLib", "SerGetBuf") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerGetBuf)
+        }
+        ("InterfaceLib", "SerHShake") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerHShake)
+        }
+        ("InterfaceLib", "SerSetBrk") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerSetBrk)
+        }
+        ("InterfaceLib", "SerClrBrk") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerClrBrk)
         }
         // HMRemoveBalloon succeeds with no balloon shown; GZSaveHnd is nil
         // outside a grow-zone procedure.
@@ -4369,8 +4404,11 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "OpenSlot") => {
             PpcImportDispatcherTarget::ToolboxCompat(PpcToolboxCompatOperation::OpenSlot)
         }
-        // Neither a serial port driver nor an Ethernet driver is open.
-        ("InterfaceLib", "SerStatus" | "EGetInfo") => {
+        ("InterfaceLib", "SerStatus") => {
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerStatus)
+        }
+        // No Ethernet driver is open.
+        ("InterfaceLib", "EGetInfo") => {
             PpcImportDispatcherTarget::ToolboxCompat(PpcToolboxCompatOperation::UnopenedDriver)
         }
         // The single display is always enabled. Display Manager keeps the

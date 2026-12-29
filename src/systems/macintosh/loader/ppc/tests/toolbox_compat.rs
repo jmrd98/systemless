@@ -6,16 +6,31 @@ fn compat(operation: PpcToolboxCompatOperation, loaded: &mut PpcLoadedApp) -> Pp
 
 #[test]
 fn audit_toolbox_calls_resolve_to_native_targets() {
-    for symbol in [
-        "CloseDriver",
-        "KillIO",
-        "SerReset",
-        "SerSetBuf",
-        "SerGetBuf",
+    for (symbol, target) in [
+        (
+            "CloseDriver",
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::CloseDriver),
+        ),
+        (
+            "KillIO",
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::KillIO),
+        ),
+        (
+            "SerReset",
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerReset),
+        ),
+        (
+            "SerSetBuf",
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerSetBuf),
+        ),
+        (
+            "SerGetBuf",
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerGetBuf),
+        ),
     ] {
         assert_eq!(
             dispatcher_target_for_import("InterfaceLib", symbol),
-            PpcImportDispatcherTarget::ToolboxCompat(PpcToolboxCompatOperation::UnopenedDriver),
+            target,
             "{symbol}"
         );
     }

@@ -21,6 +21,16 @@ fn toolbox(operation: PpcToolboxCompatOperation) -> PpcImportDispatcherTarget {
 }
 
 #[test]
+fn serial_reset_without_open_driver_returns_not_open_err() {
+    let mut loaded = loaded_with(b"SerReset");
+    loaded.cpu.gpr[3] = 0x1234;
+    loaded.cpu.gpr[4] = 0x0c0a;
+    run_test_import(
+        &mut loaded,
+        PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerReset),
+    );
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(-28));
+}
 fn system_imports_resolve_to_native_targets() {
     for symbol in [
         "AECoercePtr",
@@ -89,7 +99,7 @@ fn system_imports_resolve_to_native_targets() {
         ),
         (
             "SerStatus",
-            toolbox(PpcToolboxCompatOperation::UnopenedDriver),
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerStatus),
         ),
         (
             "DMDisableDisplay",

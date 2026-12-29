@@ -1739,7 +1739,8 @@ pub(crate) fn dispatch_supported_import(
         PpcImportDispatcherTarget::GetDCtlEntry | PpcImportDispatcherTarget::GetADBInfo
         | PpcImportDispatcherTarget::AutoSleepControl
         | PpcImportDispatcherTarget::IsAutoSlpControlDisabled
-        | PpcImportDispatcherTarget::OpenDriver | PpcImportDispatcherTarget::Status
+        | PpcImportDispatcherTarget::OpenDriver | PpcImportDispatcherTarget::SerialCompat(_)
+        | PpcImportDispatcherTarget::Status
         | PpcImportDispatcherTarget::Control | PpcImportDispatcherTarget::PBControl
         | PpcImportDispatcherTarget::PBStatus => {
             dispatch_devices::dispatch_device_import(dispatch_devices::PpcDeviceDispatchContext {
