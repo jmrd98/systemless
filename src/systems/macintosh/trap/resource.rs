@@ -5167,27 +5167,30 @@ impl super::TrapDispatcher {
             //   #define PBKillIO(pb, async) ((async) ? PBKillIOAsync(pb)
             //                                        : PBKillIOSync(pb))
             //
-            // Systemless HLE compromise: the synchronous-I/O HLE has no async
-            // I/O queue to walk and no driver-side KillIO routines to
-            // invoke, so the trap collapses to a no-op that writes noErr
-            // (0) into both D0 and pb.ioResult. BasiliskII dispatches the
-            // real ROM PB trap and is expected to return whatever the
-            // unit-table lookup produces for a refNum that does not map
-            // to an installed driver (typically badUnitErr -21 or
-            // unitEmptyErr -22) or whatever the driver's KillIO routine
-            // returns for a real one. The absolute return value
-            // therefore differs between the two; the behavioral
-            // invariants are (a) the dispatcher convention writing the
-            // same OSErr into both D0 and ioResult, and (b) the
-            // register-only OS-bit FUNCTION calling convention
-            // preserving A7.
+            // Systemless routes open serial refnums through the driver's
+            // KillIO control, which aborts pending read/write PBs and queues
+            // their completions with abortErr (-27). Other refs retain the
+            // HLE's noErr behavior. In either case, mirror the function
+            // result into D0 and pb.ioResult per the Device Manager
+            // dispatcher convention.
             //
             // Regression coverage:
             //   pbkillio_writes_same_oserr_to_d0_and_ioresult_preserving_stack
             (false, 0x06) => {
                 let pb = cpu.read_reg(Register::A0);
-                bus.write_word(pb + 16, 0); // noErr → pb.ioResult
-                cpu.write_reg(Register::D0, 0); // noErr → D0
+                let mut result = 0i16;
+                if pb != 0 {
+                    let io_ref_num = bus.read_word(pb + 24);
+                    if let Some(reference) = self
+                        .serial_driver
+                        .with_ref(|driver| driver.ref_info(io_ref_num))
+                    {
+                        let mut cs_param = [0u8; 12];
+                        result = self.serial_control(bus, reference, 1, &mut cs_param);
+                    }
+                }
+                bus.write_word(pb + 16, result as u16);
+                cpu.write_reg(Register::D0, result as i32 as u32);
                 Ok(())
             }
 
