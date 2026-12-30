@@ -14995,22 +14995,141 @@ fn serial_input_read_before_output_open_returns_not_open_err() {
 }
 
 #[test]
-fn serial_empty_synchronous_read_returns_read_err() {
+fn serial_synchronous_read_parks_until_delayed_input_completes_full_count() {
     let (mut disp, mut cpu, mut bus) = setup();
     let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
     let pb = SERIAL_TEST_PB;
-    let buffer = bus.alloc(1);
+    let buffer = bus.alloc(4);
     bus.fill_bytes(pb, 64, 0);
     cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 16, 0x7777);
+    bus.write_long(pb + 12, 0x360700);
     bus.write_word(pb + 24, input as u16);
     bus.write_long(pb + 32, buffer);
-    bus.write_long(pb + 36, 1);
+    bus.write_long(pb + 36, 4);
+    bus.write_long(pb + 40, 0x7777);
+
+    call(&mut disp, false, 0x02, &mut cpu, &mut bus).unwrap();
+    assert_eq!(
+        disp.pending_serial_sync,
+        Some(pb),
+        "synchronous read with no input must park the foreground request"
+    );
+    assert_eq!(bus.read_word(pb + 16), 0x7777);
+    assert!(!disp.service_pending_serial_sync(&mut cpu));
+
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"ab"), 0);
+    assert_eq!(disp.pending_serial_sync, Some(pb), "partial input keeps waiting");
+    assert_eq!(bus.read_word(pb + 16), 0x7777);
+
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"cd"), 4);
+    assert_eq!(bus.read_bytes(buffer, 4), b"abcd");
+    assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(pb + 40), 4);
+    assert_eq!(bus.read_long(pb + 12), 0, "synchronous completion clears ioCompletion");
+    assert!(disp.service_pending_serial_sync(&mut cpu));
+    assert_eq!(cpu.read_reg(Register::D0) as i32 as i16, SERIAL_NO_ERR);
+    assert_eq!(disp.pending_serial_sync, None);
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"zz"), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+fn serial_synchronous_read_completes_inline_and_clears_stale_completion() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    disp.serial_driver
+        .with_mut(|driver| driver.push_input(0, b"abc"));
+    let pb = SERIAL_TEST_PB;
+    let buffer = bus.alloc(4);
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, 0x360800);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, 3);
 
     call(&mut disp, false, 0x02, &mut cpu, &mut bus).unwrap();
 
-    assert_eq!(cpu.read_reg(Register::D0) as i32, -19);
-    assert_eq!(bus.read_word(pb + 16) as i16, -19);
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(pb + 40), 3);
+    assert_eq!(bus.read_bytes(buffer, 3), b"abc");
+    assert_eq!(bus.read_long(pb + 12), 0);
+    assert_eq!(disp.pending_serial_sync, None);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+fn serial_zero_length_synchronous_requests_complete_immediately() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let pb = SERIAL_TEST_PB;
+    let buffer = bus.alloc(4);
+    for (trap, refnum) in [(0x02u16, input), (0x03u16, output)] {
+        bus.fill_bytes(pb, 64, 0);
+        cpu.write_reg(Register::A0, pb);
+        bus.write_long(pb + 12, 0x360900);
+        bus.write_word(pb + 16, 0x7777);
+        bus.write_word(pb + 24, refnum as u16);
+        bus.write_long(pb + 32, buffer);
+        bus.write_long(pb + 36, 0);
+        bus.write_long(pb + 40, 0x7777);
+        bus.write_long(pb + 12, 0x360900);
+
+        call(&mut disp, false, trap, &mut cpu, &mut bus).unwrap();
+
+        assert_eq!(cpu.read_reg(Register::D0), 0);
+        assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
+        assert_eq!(bus.read_long(pb + 40), 0);
+        assert_eq!(bus.read_long(pb + 12), 0);
+        assert_eq!(disp.pending_serial_sync, None);
+        assert!(disp.pending_file_completions.is_empty());
+    }
+    assert!(disp.serial_driver.output_bytes(0).is_empty());
+}
+
+#[test]
+fn serial_async_read_with_buffered_input_queues_before_completion() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    disp.serial_driver
+        .with_mut(|driver| driver.push_input(0, b"hi"));
+    let pb = SERIAL_TEST_PB;
+    let buffer = bus.alloc(4);
+    bus.fill_bytes(buffer, 4, 0);
+    let completion_addr = 0x360a00u32;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, completion_addr);
+    bus.write_word(pb + 24, input as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, 2);
+
+    call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
     assert_eq!(bus.read_long(pb + 40), 0);
+    assert_eq!(bus.read_bytes(buffer, 2), [0, 0]);
+    assert!(disp.pending_file_completions.is_empty());
+
+    disp.serial_poll_host_input(&mut bus);
+    assert_eq!(bus.read_bytes(buffer, 2), b"hi");
+    assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(pb + 40), 2);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: pb,
+            completion_addr,
+            result: 0,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
 }
 
 #[test]
@@ -15236,6 +15355,72 @@ fn serial_killio_control_returns_noerr() {
 }
 
 #[test]
+fn serial_async_control_and_status_complete_once_later() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let control_pb = 0x350000u32;
+    let control_completion = 0x361000u32;
+    bus.fill_bytes(control_pb, 64, 0);
+    cpu.write_reg(Register::A0, control_pb);
+    bus.write_long(control_pb + 12, control_completion);
+    bus.write_word(control_pb + 24, output as u16);
+    bus.write_word(control_pb + 26, 13);
+    bus.write_word(control_pb + 28, 57000);
+    bus.write_word(control_pb + 16, 0x7777);
+
+    call_trap_word(&mut disp, 0xA404, &mut cpu, &mut bus).unwrap();
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(control_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(control_pb + 12), control_completion);
+    assert_eq!(bus.read_word(control_pb + 28), 57000);
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_poll_pending(&mut bus), 1);
+    assert_eq!(bus.read_word(control_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_word(control_pb + 28), 57600);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: control_pb,
+            completion_addr: control_completion,
+            result: 0,
+        })
+    );
+    assert_eq!(disp.serial_poll_pending(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
+
+    let status_pb = 0x350080u32;
+    let status_completion = 0x361040u32;
+    bus.fill_bytes(status_pb, 64, 0);
+    cpu.write_reg(Register::A0, status_pb);
+    bus.write_long(status_pb + 12, status_completion);
+    bus.write_word(status_pb + 24, input as u16);
+    bus.write_word(status_pb + 26, 9);
+    bus.write_byte(status_pb + 28, 0xAA);
+    bus.write_word(status_pb + 16, 0x7777);
+
+    call_trap_word(&mut disp, 0xA405, &mut cpu, &mut bus).unwrap();
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(status_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_byte(status_pb + 28), 0xAA);
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_poll_pending(&mut bus), 1);
+    assert_eq!(bus.read_word(status_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_byte(status_pb + 28), 9);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: status_pb,
+            completion_addr: status_completion,
+            result: 0,
+        })
+    );
+    assert_eq!(disp.serial_poll_pending(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
 fn serial_pbwrite_delivers_bytes_to_peer() {
     let (mut disp, mut cpu, mut bus) = setup();
     let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
@@ -15328,8 +15513,8 @@ fn serial_async_read_completes_once_on_peer_delivery() {
     assert_eq!(bus.read_bytes(second_read_buf, 2), b"cd");
     assert_eq!(bus.read_long(pb + 40), 2);
     assert_eq!(bus.read_long(second_pb + 40), 2);
-    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
-    assert_eq!(bus.read_word(second_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_word(second_pb + 16), SERIAL_NO_ERR as u16);
     assert_eq!(
         disp.pending_file_completions.pop_front(),
         Some(crate::process_context::PendingFileCompletion {
@@ -15388,6 +15573,8 @@ fn serial_killio_cancels_pending_read_once() {
     );
     assert_eq!(bus.read_long(pb + 40), 0);
     assert_eq!(bus.read_long(second_pb + 40), 0);
+    assert_eq!(bus.read_word(pb + 16) as i16, -27);
+    assert_eq!(bus.read_word(second_pb + 16) as i16, -27);
     assert_eq!(
         disp.pending_file_completions.pop_front(),
         Some(crate::process_context::PendingFileCompletion {
@@ -15672,8 +15859,9 @@ fn unix_serial_pty_async_write_reports_wrpend_and_killio_aborts() {
 
 #[test]
 #[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
-fn unix_serial_pty_async_write_reports_partial_count() {
+fn unix_serial_pty_async_write_completes_full_count_after_peer_drain() {
     use std::io::Read;
+    use std::os::fd::AsRawFd;
 
     let (mut master, slave_path) = open_test_pty();
     let (mut disp, mut cpu, mut bus) = setup();
@@ -15695,11 +15883,37 @@ fn unix_serial_pty_async_write_reports_partial_count() {
 
     assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
     assert_eq!(bus.read_long(pb + 40), 0);
-    assert_eq!(disp.serial_poll_host_output(&mut bus), 1);
 
-    let actual_count = bus.read_long(pb + 40) as usize;
-    assert!(actual_count > 0);
-    assert!(actual_count < request_count);
+    let mut received = Vec::with_capacity(request_count);
+    let mut completed = false;
+    for _ in 0..100_000 {
+        disp.serial_poll_host_output(&mut bus);
+        loop {
+            let mut readiness = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut readiness, 1, 0) };
+            if ready <= 0 || readiness.revents & libc::POLLIN == 0 {
+                break;
+            }
+            let mut chunk = [0u8; 65536];
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => received.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("PTY master read failed: {error}"),
+            }
+        }
+        if !disp.pending_file_completions.is_empty() {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "async write must complete only after the full count is sent");
+    assert_eq!(bus.read_long(pb + 40) as usize, request_count);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
     assert_eq!(
         disp.pending_file_completions.pop_front(),
         Some(crate::process_context::PendingFileCompletion {
@@ -15708,10 +15922,9 @@ fn unix_serial_pty_async_write_reports_partial_count() {
             result: SERIAL_NO_ERR,
         })
     );
-
-    let mut delivered = vec![0; actual_count];
-    master.read_exact(&mut delivered).unwrap();
-    assert_eq!(delivered, vec![b'x'; actual_count]);
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(received.len(), request_count);
+    assert!(received.iter().all(|byte| *byte == b'x'));
 }
 
 #[test]
@@ -15834,6 +16047,54 @@ fn unix_serial_host_write_error_returns_classic_writ_err() {
         serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"x"),
         (-20, 0)
     );
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn unix_serial_flush_failure_preserves_pending_queues() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, std::path::PathBuf::from("/dev/full"));
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    let read_pb = 0x350000u32;
+    let read_completion = 0x362000u32;
+    let read_buffer = bus.alloc(2);
+    bus.fill_bytes(read_pb, 64, 0);
+    cpu.write_reg(Register::A0, read_pb);
+    bus.write_long(read_pb + 12, read_completion);
+    bus.write_word(read_pb + 24, input as u16);
+    bus.write_long(read_pb + 32, read_buffer);
+    bus.write_long(read_pb + 36, 2);
+    call_trap_word(&mut disp, 0xA402, &mut cpu, &mut bus).unwrap();
+    assert_eq!(bus.read_word(read_pb + 16), SERIAL_IN_PROGRESS);
+
+    let write_pb = 0x350080u32;
+    let write_completion = 0x362040u32;
+    let write_buffer = bus.alloc(2);
+    bus.write_bytes(write_buffer, b"xy");
+    bus.fill_bytes(write_pb, 64, 0);
+    cpu.write_reg(Register::A0, write_pb);
+    bus.write_long(write_pb + 12, write_completion);
+    bus.write_word(write_pb + 24, output as u16);
+    bus.write_long(write_pb + 32, write_buffer);
+    bus.write_long(write_pb + 36, 2);
+    call_trap_word(&mut disp, 0xA403, &mut cpu, &mut bus).unwrap();
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 1, [0u8; 12]),
+        SERIAL_CONTROL_ERR
+    );
+    assert_eq!(bus.read_word(read_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, output, 8, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_byte(SERIAL_TEST_CS_PARAM + 2), 1, "rdPend remains set");
+    assert_eq!(bus.read_byte(SERIAL_TEST_CS_PARAM + 3), 1, "wrPend remains set");
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use super::dispatch::{
     raw_trap_route, selector_operation_route, OsRoutineVariant, SelectorOperationRoute,
 };
+use super::serial::request_mode_for_parameter_block_trap;
 use super::manager::{TrapManager, TrapManagerSetError, TrapTableKind};
 use crate::callback_manager::CallbackTaskArchitecture;
 use crate::cpu::{CpuOps, Register};
@@ -2613,6 +2614,8 @@ impl super::TrapDispatcher {
             // requests return controlErr (IM:Devices 1994, pp. 1-35--1-36, 1-77).
             (false, 0x04) => {
                 let pb = cpu.read_reg(Register::A0);
+                let async_call = request_mode_for_parameter_block_trap(self.current_trap_word, 0x04)
+                    == super::serial::SerialIoMode::Asynchronous;
                 // Apple's OSTraps.a SetSoundVol glue issues Control(-4, 2)
                 // with its INTEGER level directly in csParam (PB+28).
                 // Handle the Sound Driver before interpreting video csCodes.
@@ -2657,14 +2660,21 @@ impl super::TrapDispatcher {
                         let mut cs_param = [0u8; 12];
                         cs_param.copy_from_slice(&bus.read_bytes(pb + 28, 12));
                         let cs_code = bus.read_word(pb + 26);
-                        let result = self.serial_control(
+                        let completion_addr = bus.read_long(pb + 12);
+                        let mode = if async_call {
+                            super::serial::SerialIoMode::Asynchronous
+                        } else {
+                            super::serial::SerialIoMode::Synchronous
+                        };
+                        let result = self.serial_submit_control(
                             bus,
                             reference,
                             cs_code,
                             &mut cs_param,
+                            mode,
+                            pb,
+                            completion_addr,
                         );
-                        bus.write_bytes(pb + 28, &cs_param);
-                        bus.write_word(pb + 16, result as u16);
                         cpu.write_reg(Register::D0, result as i32 as u32);
                         return Some(Ok(()));
                     }
@@ -2945,6 +2955,8 @@ impl super::TrapDispatcher {
             //   src/trap/memory.rs::pbstatus_writes_same_oserr_to_d0_and_ioresult_preserving_stack
             (false, 0x05) => {
                 let pb = cpu.read_reg(Register::A0);
+                let async_call = request_mode_for_parameter_block_trap(self.current_trap_word, 0x05)
+                    == super::serial::SerialIoMode::Asynchronous;
                 if pb != 0 {
                     let io_ref_num = bus.read_word(pb + 24);
                     let cs_code = bus.read_word(pb + 26);
@@ -2954,11 +2966,21 @@ impl super::TrapDispatcher {
                     {
                         let mut cs_param = [0u8; 12];
                         cs_param.copy_from_slice(&bus.read_bytes(pb + 28, 12));
-                        let result = self.serial_driver.with_mut(|driver| {
-                            driver.status(reference, cs_code, &mut cs_param)
-                        });
-                        bus.write_bytes(pb + 28, &cs_param);
-                        bus.write_word(pb + 16, result as u16);
+                        let completion_addr = bus.read_long(pb + 12);
+                        let mode = if async_call {
+                            super::serial::SerialIoMode::Asynchronous
+                        } else {
+                            super::serial::SerialIoMode::Synchronous
+                        };
+                        let result = self.serial_submit_status(
+                            bus,
+                            reference,
+                            cs_code,
+                            &mut cs_param,
+                            mode,
+                            pb,
+                            completion_addr,
+                        );
                         cpu.write_reg(Register::D0, result as i32 as u32);
                         return Some(Ok(()));
                     }

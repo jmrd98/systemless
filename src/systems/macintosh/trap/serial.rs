@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+use crate::cpu::{CpuOps, Register};
 use crate::memory::MemoryBus;
 
 const NO_ERR: i16 = 0;
@@ -34,10 +35,77 @@ pub(crate) struct SerialRef {
     pub(crate) side: SerialSide,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SerialIoDirection {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SerialIoMode {
+    Synchronous,
+    Asynchronous,
+}
+
+pub(crate) fn request_mode_for_parameter_block_trap(trap_word: u16, slot: u8) -> SerialIoMode {
+    if (trap_word & 0x00ff) == u16::from(slot) && (trap_word & 0x0400) != 0 {
+        SerialIoMode::Asynchronous
+    } else {
+        SerialIoMode::Synchronous
+    }
+}
+
+pub(crate) fn request_mode_for_import(symbol_name: &str, async_symbol: &str) -> SerialIoMode {
+    if symbol_name == async_symbol {
+        SerialIoMode::Asynchronous
+    } else {
+        SerialIoMode::Synchronous
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SerialIoSubmit {
+    Completed(i16),
+    Suspended,
+    Queued,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SerialSyncResume {
+    None,
+    Pending,
+    Ready(i16),
+}
+
+pub(crate) struct SerialIoRequestSpec {
+    pub(crate) reference: SerialRef,
+    pub(crate) direction: SerialIoDirection,
+    pub(crate) mode: SerialIoMode,
+    pub(crate) parameter_block: u32,
+    pub(crate) buffer: u32,
+    pub(crate) request_count: usize,
+    pub(crate) completion_addr: u32,
+    pub(crate) write_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SerialPublication {
+    pub(crate) parameter_block: u32,
+    pub(crate) io_result: i16,
+    pub(crate) io_act_count: Option<usize>,
+    pub(crate) clear_completion: bool,
+    pub(crate) callback_addr: u32,
+    pub(crate) buffer: u32,
+    pub(crate) buffer_bytes: Vec<u8>,
+    pub(crate) cs_param: Option<[u8; 12]>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SerialDriverState {
     ports: [SerialPortState; 2],
     refs: HashMap<u16, SerialRef>,
+    sync_requests: HashMap<u32, Option<i16>>,
+    pending_control: VecDeque<SerialPendingControl>,
 }
 
 #[cfg(all(test, unix, feature = "serial-unix"))]
@@ -71,6 +139,8 @@ impl Clone for SerialDriverState {
         Self {
             ports: [self.ports[0].snapshot_clone(), self.ports[1].snapshot_clone()],
             refs: HashMap::new(),
+            sync_requests: HashMap::new(),
+            pending_control: VecDeque::new(),
         }
     }
 }
@@ -97,21 +167,218 @@ struct SerialPendingRead {
     buffer: u32,
     count: usize,
     completion_addr: u32,
+    mode: SerialIoMode,
+    data: Vec<u8>,
 }
 
 #[derive(Debug)]
 struct SerialPendingWrite {
     parameter_block: u32,
     completion_addr: u32,
+    mode: SerialIoMode,
     bytes: Vec<u8>,
+    written: usize,
 }
 
 #[derive(Debug)]
-pub(crate) struct SerialWriteCompletion {
-    pub(crate) parameter_block: u32,
-    pub(crate) completion_addr: u32,
-    pub(crate) result: i16,
-    pub(crate) actual_count: usize,
+struct SerialPendingControl {
+    parameter_block: u32,
+    completion_addr: u32,
+    result: i16,
+    cs_param: [u8; 12],
+}
+
+enum SerialReadStep {
+    Continue,
+    Blocked,
+    Complete(SerialPendingRead, i16, usize),
+    ErrorAll(Vec<(SerialPendingRead, i16, usize)>),
+}
+
+enum SerialWriteStep {
+    Blocked,
+    Complete(SerialPendingWrite, i16, usize),
+}
+
+fn read_host_into_input(state: &mut SerialPortState, max: usize) -> Result<usize, i16> {
+    let Some(file) = state.file.as_mut() else {
+        if state.device_path.is_some() {
+            state.read_error = Some(READ_ERR);
+            return Err(READ_ERR);
+        }
+        return Ok(0);
+    };
+    match read_host_device(file, max) {
+        Ok(bytes) => {
+            let len = bytes.len();
+            state.input.extend(bytes);
+            Ok(len)
+        }
+        Err(_) => {
+            state.read_error = Some(READ_ERR);
+            Err(READ_ERR)
+        }
+    }
+}
+
+fn drain_pending_read_errors(
+    pending_read: &mut VecDeque<SerialPendingRead>,
+    error: i16,
+) -> Vec<(SerialPendingRead, i16, usize)> {
+    pending_read
+        .drain(..)
+        .map(|pending| {
+            let actual = pending.data.len();
+            (pending, error, actual)
+        })
+        .collect()
+}
+
+fn advance_read_state(state: &mut SerialPortState, allow_host: bool) -> SerialReadStep {
+    if state.pending_read.is_empty() {
+        if allow_host {
+            let _ = read_host_into_input(state, 256);
+        }
+        return SerialReadStep::Blocked;
+    }
+
+    let need = state
+        .pending_read
+        .front()
+        .map(|head| head.count.saturating_sub(head.data.len()))
+        .unwrap_or(0);
+    if need > 0 && !state.input.is_empty() {
+        let take = need.min(state.input.len());
+        let bytes: Vec<u8> = state.input.drain(..take).collect();
+        state
+            .pending_read
+            .front_mut()
+            .expect("pending read exists")
+            .data
+            .extend_from_slice(&bytes);
+    }
+
+    if !state.output_open {
+        let pending = state
+            .pending_read
+            .pop_front()
+            .expect("pending read exists");
+        return SerialReadStep::Complete(pending, NOT_OPEN_ERR, 0);
+    }
+
+    let (complete, remaining) = {
+        let head = state.pending_read.front().expect("pending read exists");
+        (
+            head.data.len() >= head.count,
+            head.count.saturating_sub(head.data.len()),
+        )
+    };
+    if complete {
+        let pending = state
+            .pending_read
+            .pop_front()
+            .expect("pending read exists");
+        let actual = pending.data.len();
+        return SerialReadStep::Complete(pending, NO_ERR, actual);
+    }
+    if !allow_host {
+        return SerialReadStep::Blocked;
+    }
+
+    let SerialPortState {
+        pending_read,
+        file,
+        device_path,
+        read_error,
+        ..
+    } = state;
+    let Some(file) = file.as_mut() else {
+        if device_path.is_some() {
+            *read_error = Some(READ_ERR);
+            return SerialReadStep::ErrorAll(drain_pending_read_errors(pending_read, READ_ERR));
+        }
+        return SerialReadStep::Blocked;
+    };
+    match read_host_device(file, remaining.min(4096)) {
+        Ok(bytes) if !bytes.is_empty() => {
+            if let Some(head) = pending_read.front_mut() {
+                head.data.extend_from_slice(&bytes);
+            }
+            SerialReadStep::Continue
+        }
+        Ok(_) => SerialReadStep::Blocked,
+        Err(_) => {
+            *read_error = Some(READ_ERR);
+            SerialReadStep::ErrorAll(drain_pending_read_errors(pending_read, READ_ERR))
+        }
+    }
+}
+
+fn advance_write_state(state: &mut SerialPortState) -> SerialWriteStep {
+    let (has_front, front_complete) = match state.pending_write.front() {
+        Some(head) => (true, head.written >= head.bytes.len()),
+        None => (false, false),
+    };
+    if !has_front {
+        return SerialWriteStep::Blocked;
+    }
+    if !state.output_open {
+        let pending = state
+            .pending_write
+            .pop_front()
+            .expect("pending write exists");
+        return SerialWriteStep::Complete(pending, NOT_OPEN_ERR, 0);
+    }
+    if front_complete {
+        let pending = state
+            .pending_write
+            .pop_front()
+            .expect("pending write exists");
+        let actual = pending.bytes.len();
+        return SerialWriteStep::Complete(pending, NO_ERR, actual);
+    }
+
+    let SerialPortState {
+        pending_write,
+        file,
+        device_path,
+        output,
+        ..
+    } = state;
+    if let Some(file) = file.as_mut() {
+        let head = pending_write.front_mut().expect("pending write exists");
+        loop {
+            if head.written >= head.bytes.len() {
+                let actual = head.bytes.len();
+                let pending = pending_write.pop_front().expect("pending write exists");
+                return SerialWriteStep::Complete(pending, NO_ERR, actual);
+            }
+            match file.write(&head.bytes[head.written..]) {
+                Ok(0) => return SerialWriteStep::Blocked,
+                Ok(written) => head.written += written,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    return SerialWriteStep::Blocked;
+                }
+                Err(_) => {
+                    let pending = pending_write.pop_front().expect("pending write exists");
+                    let actual = pending.written;
+                    return SerialWriteStep::Complete(pending, WRITE_ERR, actual);
+                }
+            }
+        }
+    }
+    if device_path.is_some() {
+        let pending = pending_write.pop_front().expect("pending write exists");
+        let actual = pending.written;
+        return SerialWriteStep::Complete(pending, WRITE_ERR, actual);
+    }
+    let pending = pending_write.pop_front().expect("pending write exists");
+    output.extend_from_slice(&pending.bytes[pending.written..]);
+    let actual = pending.bytes.len();
+    SerialWriteStep::Complete(pending, NO_ERR, actual)
 }
 
 impl SerialPortState {
@@ -192,10 +459,6 @@ impl SerialDriverState {
 
     pub(crate) fn ref_info(&self, refnum: u16) -> Option<SerialRef> {
         self.refs.get(&refnum).copied()
-    }
-
-    pub(crate) fn output_open(&self, port: usize) -> bool {
-        self.ports[port].output_open
     }
 
     pub(crate) fn control(
@@ -345,31 +608,30 @@ impl SerialDriverState {
         Ok(Vec::new())
     }
 
-    pub(crate) fn close_ref(&mut self, refnum: u16) -> (bool, Vec<(u32, u32)>) {
+    pub(crate) fn close_ref(&mut self, refnum: u16) -> (bool, Vec<SerialPublication>) {
         let Some(reference) = self.refs.remove(&refnum) else {
             return (false, Vec::new());
         };
-        let pending = if reference.side == SerialSide::Output {
-            let port = &mut self.ports[reference.port];
-            port.output_open = false;
-            port.file = None;
-            port.input.clear();
-            port.read_error = None;
-            let mut pending = port
-                .pending_read
-                .drain(..)
-                .map(|pending| (pending.parameter_block, pending.completion_addr))
-                .collect::<Vec<_>>();
-            pending.extend(
-                port.pending_write
-                    .drain(..)
-                    .map(|pending| (pending.parameter_block, pending.completion_addr)),
-            );
-            pending
-        } else {
-            Vec::new()
-        };
-        (true, pending)
+        let mut publications = Vec::new();
+        if reference.side == SerialSide::Output {
+            let (reads, writes) = {
+                let port = &mut self.ports[reference.port];
+                port.output_open = false;
+                port.file = None;
+                port.input.clear();
+                port.read_error = None;
+                let reads: Vec<SerialPendingRead> = port.pending_read.drain(..).collect();
+                let writes: Vec<SerialPendingWrite> = port.pending_write.drain(..).collect();
+                (reads, writes)
+            };
+            for pending in reads {
+                publications.push(self.publish_read_completion(pending, ABORT_ERR, 0));
+            }
+            for pending in writes {
+                publications.push(self.publish_write_completion(pending, ABORT_ERR, 0));
+            }
+        }
+        (true, publications)
     }
 
     pub(crate) fn write_output(
@@ -388,42 +650,411 @@ impl SerialDriverState {
         Ok(bytes.len())
     }
 
-    pub(crate) fn queue_pending_write(
-        &mut self,
-        port: usize,
-        parameter_block: u32,
-        completion_addr: u32,
-        bytes: Vec<u8>,
-    ) {
-        self.ports[port]
-            .pending_write
-            .push_back(SerialPendingWrite {
-                parameter_block,
-                completion_addr,
-                bytes,
-            });
+    fn sync_result_publication(spec: &SerialIoRequestSpec, result: i16, actual: usize) -> SerialPublication {
+        SerialPublication {
+            parameter_block: spec.parameter_block,
+            io_result: result,
+            io_act_count: Some(actual),
+            clear_completion: true,
+            callback_addr: 0,
+            buffer: spec.buffer,
+            buffer_bytes: Vec::new(),
+            cs_param: None,
+        }
     }
 
-    pub(crate) fn poll_pending_write(&mut self, port: usize) -> Option<SerialWriteCompletion> {
-        let state = &mut self.ports[port];
-        let pending = state.pending_write.pop_front()?;
-        let (result, actual_count) = if let Some(file) = state.file.as_mut() {
-            match file.write(&pending.bytes) {
-                Ok(actual_count) => (NO_ERR, actual_count),
-                Err(_) => (WRITE_ERR, 0),
-            }
-        } else if state.device_path.is_some() {
-            (WRITE_ERR, 0)
+    fn publish_read_completion(
+        &mut self,
+        pending: SerialPendingRead,
+        result: i16,
+        actual: usize,
+    ) -> SerialPublication {
+        let buffer_bytes = if actual > 0 {
+            let len = actual.min(pending.data.len());
+            pending.data[..len].to_vec()
         } else {
-            state.output.extend_from_slice(&pending.bytes);
-            (NO_ERR, pending.bytes.len())
+            Vec::new()
         };
-        Some(SerialWriteCompletion {
+        let (clear_completion, callback_addr) = if pending.mode == SerialIoMode::Synchronous {
+            self.sync_requests
+                .insert(pending.parameter_block, Some(result));
+            (true, 0)
+        } else {
+            (false, pending.completion_addr)
+        };
+        SerialPublication {
             parameter_block: pending.parameter_block,
-            completion_addr: pending.completion_addr,
-            result,
-            actual_count,
-        })
+            io_result: result,
+            io_act_count: Some(actual),
+            clear_completion,
+            callback_addr,
+            buffer: pending.buffer,
+            buffer_bytes,
+            cs_param: None,
+        }
+    }
+
+    fn publish_write_completion(
+        &mut self,
+        pending: SerialPendingWrite,
+        result: i16,
+        actual: usize,
+    ) -> SerialPublication {
+        let (clear_completion, callback_addr) = if pending.mode == SerialIoMode::Synchronous {
+            self.sync_requests
+                .insert(pending.parameter_block, Some(result));
+            (true, 0)
+        } else {
+            (false, pending.completion_addr)
+        };
+        SerialPublication {
+            parameter_block: pending.parameter_block,
+            io_result: result,
+            io_act_count: Some(actual),
+            clear_completion,
+            callback_addr,
+            buffer: 0,
+            buffer_bytes: Vec::new(),
+            cs_param: None,
+        }
+    }
+
+    fn progress_reads_port(
+        &mut self,
+        port: usize,
+        allow_host: bool,
+    ) -> (usize, Vec<SerialPublication>) {
+        let mut delivered = 0usize;
+        let mut publications = Vec::new();
+        loop {
+            match advance_read_state(&mut self.ports[port], allow_host) {
+                SerialReadStep::Blocked => break,
+                SerialReadStep::Continue => continue,
+                SerialReadStep::Complete(pending, result, actual) => {
+                    if result == NO_ERR || actual > 0 {
+                        delivered += actual;
+                    }
+                    publications.push(self.publish_read_completion(pending, result, actual));
+                }
+                SerialReadStep::ErrorAll(list) => {
+                    for (pending, result, actual) in list {
+                        if actual > 0 {
+                            delivered += actual;
+                        }
+                        publications.push(self.publish_read_completion(pending, result, actual));
+                    }
+                    break;
+                }
+            }
+        }
+        (delivered, publications)
+    }
+
+    fn progress_writes_port(&mut self, port: usize) -> Vec<SerialPublication> {
+        let mut publications = Vec::new();
+        loop {
+            match advance_write_state(&mut self.ports[port]) {
+                SerialWriteStep::Blocked => break,
+                SerialWriteStep::Complete(pending, result, actual) => {
+                    publications.push(self.publish_write_completion(pending, result, actual));
+                    if result == WRITE_ERR {
+                        break;
+                    }
+                }
+            }
+        }
+        publications
+    }
+
+    pub(crate) fn submit_io(
+        &mut self,
+        spec: SerialIoRequestSpec,
+    ) -> (SerialIoSubmit, Vec<SerialPublication>) {
+        let port = spec.reference.port;
+        let parameter_block = spec.parameter_block;
+        if spec.mode == SerialIoMode::Synchronous {
+            if !self.ports[port].output_open {
+                return (
+                    SerialIoSubmit::Completed(NOT_OPEN_ERR),
+                    vec![Self::sync_result_publication(&spec, NOT_OPEN_ERR, 0)],
+                );
+            }
+            if spec.request_count == 0 {
+                return (
+                    SerialIoSubmit::Completed(NO_ERR),
+                    vec![Self::sync_result_publication(&spec, NO_ERR, 0)],
+                );
+            }
+            let queue_nonempty = match spec.direction {
+                SerialIoDirection::Read => !self.ports[port].pending_read.is_empty(),
+                SerialIoDirection::Write => !self.ports[port].pending_write.is_empty(),
+            };
+            match spec.direction {
+                SerialIoDirection::Read => {
+                    self.ports[port].pending_read.push_back(SerialPendingRead {
+                        parameter_block,
+                        buffer: spec.buffer,
+                        count: spec.request_count,
+                        completion_addr: spec.completion_addr,
+                        mode: SerialIoMode::Synchronous,
+                        data: Vec::new(),
+                    });
+                }
+                SerialIoDirection::Write => {
+                    self.ports[port]
+                        .pending_write
+                        .push_back(SerialPendingWrite {
+                            parameter_block,
+                            completion_addr: spec.completion_addr,
+                            mode: SerialIoMode::Synchronous,
+                            bytes: spec.write_bytes,
+                            written: 0,
+                        });
+                }
+            }
+            if queue_nonempty {
+                self.sync_requests.insert(parameter_block, None);
+                return (SerialIoSubmit::Suspended, Vec::new());
+            }
+            let publications = match spec.direction {
+                SerialIoDirection::Read => self.progress_reads_port(port, true).1,
+                SerialIoDirection::Write => self.progress_writes_port(port),
+            };
+            if let Some(completed) = publications
+                .iter()
+                .find(|publication| publication.parameter_block == parameter_block)
+            {
+                let result = completed.io_result;
+                self.sync_requests.remove(&parameter_block);
+                (SerialIoSubmit::Completed(result), publications)
+            } else {
+                self.sync_requests.insert(parameter_block, None);
+                (SerialIoSubmit::Suspended, Vec::new())
+            }
+        } else {
+            match spec.direction {
+                SerialIoDirection::Read => {
+                    self.ports[port].pending_read.push_back(SerialPendingRead {
+                        parameter_block,
+                        buffer: spec.buffer,
+                        count: spec.request_count,
+                        completion_addr: spec.completion_addr,
+                        mode: SerialIoMode::Asynchronous,
+                        data: Vec::new(),
+                    });
+                }
+                SerialIoDirection::Write => {
+                    self.ports[port]
+                        .pending_write
+                        .push_back(SerialPendingWrite {
+                            parameter_block,
+                            completion_addr: spec.completion_addr,
+                            mode: SerialIoMode::Asynchronous,
+                            bytes: spec.write_bytes,
+                            written: 0,
+                        });
+                }
+            }
+            (
+                SerialIoSubmit::Queued,
+                vec![SerialPublication {
+                    parameter_block,
+                    io_result: 1,
+                    io_act_count: Some(0),
+                    clear_completion: false,
+                    callback_addr: 0,
+                    buffer: spec.buffer,
+                    buffer_bytes: Vec::new(),
+                    cs_param: None,
+                }],
+            )
+        }
+    }
+
+    pub(crate) fn deliver_input(
+        &mut self,
+        port: usize,
+        bytes: &[u8],
+    ) -> (usize, Vec<SerialPublication>) {
+        self.ports[port].input.extend(bytes);
+        self.progress_reads_port(port, false)
+    }
+
+    pub(crate) fn poll_read(&mut self, port: usize) -> (usize, Vec<SerialPublication>) {
+        self.progress_reads_port(port, true)
+    }
+
+    pub(crate) fn poll_write(&mut self, port: usize) -> Vec<SerialPublication> {
+        self.progress_writes_port(port)
+    }
+
+    fn cancel_pending_requests(&mut self, port: usize) -> Vec<SerialPublication> {
+        let (reads, writes) = {
+            let state = &mut self.ports[port];
+            let reads: Vec<SerialPendingRead> = state.pending_read.drain(..).collect();
+            let writes: Vec<SerialPendingWrite> = state.pending_write.drain(..).collect();
+            (reads, writes)
+        };
+        let mut publications = Vec::new();
+        for pending in reads {
+            publications.push(self.publish_read_completion(pending, ABORT_ERR, 0));
+        }
+        for pending in writes {
+            publications.push(self.publish_write_completion(pending, ABORT_ERR, 0));
+        }
+        publications
+    }
+
+    fn control_with_cancel(
+        &mut self,
+        reference: SerialRef,
+        cs_code: u16,
+        cs_param: &mut [u8; 12],
+    ) -> (i16, Vec<SerialPublication>) {
+        let result = self.control(reference, cs_code, cs_param);
+        let events = if cs_code == 1 && result == NO_ERR {
+            self.cancel_pending_requests(reference.port)
+        } else {
+            Vec::new()
+        };
+        (result, events)
+    }
+
+    pub(crate) fn cancel_control(&mut self, reference: SerialRef) -> (i16, Vec<SerialPublication>) {
+        let mut cs_param = [0u8; 12];
+        self.control_with_cancel(reference, 1, &mut cs_param)
+    }
+
+    pub(crate) fn submit_control(
+        &mut self,
+        reference: SerialRef,
+        cs_code: u16,
+        cs_param: &mut [u8; 12],
+        mode: SerialIoMode,
+        parameter_block: u32,
+        completion_addr: u32,
+    ) -> (i16, Vec<SerialPublication>) {
+        let (result, mut publications) = self.control_with_cancel(reference, cs_code, cs_param);
+        match mode {
+            SerialIoMode::Synchronous => {
+                publications.push(SerialPublication {
+                    parameter_block,
+                    io_result: result,
+                    io_act_count: None,
+                    clear_completion: true,
+                    callback_addr: 0,
+                    buffer: 0,
+                    buffer_bytes: Vec::new(),
+                    cs_param: Some(*cs_param),
+                });
+                (result, publications)
+            }
+            SerialIoMode::Asynchronous => {
+                self.pending_control.push_back(SerialPendingControl {
+                    parameter_block,
+                    completion_addr,
+                    result,
+                    cs_param: *cs_param,
+                });
+                publications.push(SerialPublication {
+                    parameter_block,
+                    io_result: 1,
+                    io_act_count: None,
+                    clear_completion: false,
+                    callback_addr: 0,
+                    buffer: 0,
+                    buffer_bytes: Vec::new(),
+                    cs_param: None,
+                });
+                (0, publications)
+            }
+        }
+    }
+
+    pub(crate) fn submit_status(
+        &mut self,
+        reference: SerialRef,
+        cs_code: u16,
+        cs_param: &mut [u8; 12],
+        mode: SerialIoMode,
+        parameter_block: u32,
+        completion_addr: u32,
+    ) -> (i16, Vec<SerialPublication>) {
+        let result = self.status(reference, cs_code, cs_param);
+        match mode {
+            SerialIoMode::Synchronous => (
+                result,
+                vec![SerialPublication {
+                    parameter_block,
+                    io_result: result,
+                    io_act_count: None,
+                    clear_completion: true,
+                    callback_addr: 0,
+                    buffer: 0,
+                    buffer_bytes: Vec::new(),
+                    cs_param: Some(*cs_param),
+                }],
+            ),
+            SerialIoMode::Asynchronous => {
+                self.pending_control.push_back(SerialPendingControl {
+                    parameter_block,
+                    completion_addr,
+                    result,
+                    cs_param: *cs_param,
+                });
+                (
+                    0,
+                    vec![SerialPublication {
+                        parameter_block,
+                        io_result: 1,
+                        io_act_count: None,
+                        clear_completion: false,
+                        callback_addr: 0,
+                        buffer: 0,
+                        buffer_bytes: Vec::new(),
+                        cs_param: None,
+                    }],
+                )
+            }
+        }
+    }
+
+    pub(crate) fn poll_control(&mut self) -> Vec<SerialPublication> {
+        let pending: Vec<SerialPendingControl> = self.pending_control.drain(..).collect();
+        pending
+            .into_iter()
+            .map(|pending| SerialPublication {
+                parameter_block: pending.parameter_block,
+                io_result: pending.result,
+                io_act_count: None,
+                clear_completion: false,
+                callback_addr: pending.completion_addr,
+                buffer: 0,
+                buffer_bytes: Vec::new(),
+                cs_param: Some(pending.cs_param),
+            })
+            .collect()
+    }
+
+    pub(crate) fn sync_resume_state(&mut self, parameter_block: u32) -> SerialSyncResume {
+        match self.sync_requests.get(&parameter_block).copied() {
+            Some(Some(result)) => {
+                self.sync_requests.remove(&parameter_block);
+                SerialSyncResume::Ready(result)
+            }
+            Some(None) => SerialSyncResume::Pending,
+            None => SerialSyncResume::None,
+        }
+    }
+
+    pub(crate) fn take_sync_result(&mut self, parameter_block: u32) -> Option<i16> {
+        match self.sync_requests.get(&parameter_block).copied() {
+            Some(Some(result)) => {
+                self.sync_requests.remove(&parameter_block);
+                Some(result)
+            }
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -431,77 +1062,6 @@ impl SerialDriverState {
         &self.ports[port].output
     }
 
-    pub(crate) fn queue_read(
-        &mut self,
-        port: usize,
-        parameter_block: u32,
-        buffer: u32,
-        count: usize,
-        completion_addr: u32,
-    ) {
-        self.ports[port]
-            .pending_read
-            .push_back(SerialPendingRead {
-                parameter_block,
-                buffer,
-                count,
-                completion_addr,
-            });
-    }
-
-    pub(crate) fn take_pending_read_errors(&mut self, port: usize) -> Vec<(u32, u32, i16)> {
-        let state = &mut self.ports[port];
-        let error = state.read_error.take().unwrap_or(READ_ERR);
-        state
-            .pending_read
-            .drain(..)
-            .map(|pending| (pending.parameter_block, pending.completion_addr, error))
-            .collect()
-    }
-
-    pub(crate) fn cancel_pending_io(&mut self, port: usize) -> Vec<(u32, u32)> {
-        let state = &mut self.ports[port];
-        let mut pending = state
-            .pending_read
-            .drain(..)
-            .map(|request| (request.parameter_block, request.completion_addr))
-            .collect::<Vec<_>>();
-        pending.extend(
-            state
-                .pending_write
-                .drain(..)
-                .map(|request| (request.parameter_block, request.completion_addr)),
-        );
-        pending
-    }
-
-    pub(crate) fn deliver_input_to_pending_reads(
-        &mut self,
-        port: usize,
-        bytes: &[u8],
-    ) -> Vec<(u32, u32, u32, Vec<u8>)> {
-        let state = &mut self.ports[port];
-        state.input.extend(bytes);
-        let mut completed = Vec::new();
-        while let Some(pending) = state.pending_read.front() {
-            let count = pending.count.min(state.input.len());
-            if count == 0 {
-                break;
-            }
-            let pending = state
-                .pending_read
-                .pop_front()
-                .expect("pending read was checked");
-            let data = state.input.drain(..count).collect();
-            completed.push((
-                pending.parameter_block,
-                pending.buffer,
-                pending.completion_addr,
-                data,
-            ));
-        }
-        completed
-    }
 
     pub(crate) fn status(
         &mut self,
@@ -879,7 +1439,12 @@ fn read_host_device(file: &mut File, max: usize) -> std::io::Result<Vec<u8>> {
             buffer.truncate(read);
             Ok(buffer)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(Vec::new()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || error.kind() == std::io::ErrorKind::Interrupted =>
+        {
+            Ok(Vec::new())
+        }
         Err(error) => Err(error),
     }
 }
@@ -921,33 +1486,117 @@ impl super::dispatch::TrapDispatcher {
             .with_mut(|driver| driver.configure_port_path(port, path));
     }
 
-    pub(crate) fn serial_control(
+    fn serial_apply_publications(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+        publications: Vec<SerialPublication>,
+    ) -> usize {
+        let mut callbacks = 0;
+        for publication in publications {
+            if !publication.buffer_bytes.is_empty() {
+                bus.write_bytes(publication.buffer, &publication.buffer_bytes);
+            }
+            if let Some(actual) = publication.io_act_count {
+                bus.write_long(publication.parameter_block + 40, actual as u32);
+            }
+            if let Some(cs_param) = publication.cs_param {
+                bus.write_bytes(publication.parameter_block + 28, &cs_param);
+            }
+            bus.write_word(publication.parameter_block + 16, publication.io_result as u16);
+            if publication.clear_completion {
+                bus.write_long(publication.parameter_block + 12, 0);
+            }
+            if publication.callback_addr != 0 {
+                self.pending_file_completions.push_back(
+                    crate::process_context::PendingFileCompletion {
+                        parameter_block: publication.parameter_block,
+                        completion_addr: publication.callback_addr,
+                        result: publication.io_result,
+                    },
+                );
+                callbacks += 1;
+            }
+        }
+        callbacks
+    }
+
+    pub(crate) fn serial_submit_io(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+        spec: SerialIoRequestSpec,
+    ) -> SerialIoSubmit {
+        let (submit, publications) = self.serial_driver.with_mut(|driver| driver.submit_io(spec));
+        self.serial_apply_publications(bus, publications);
+        submit
+    }
+
+    pub(crate) fn serial_submit_control(
         &mut self,
         bus: &mut crate::memory::MacMemoryBus,
         reference: SerialRef,
         cs_code: u16,
         cs_param: &mut [u8; 12],
+        mode: SerialIoMode,
+        parameter_block: u32,
+        completion_addr: u32,
     ) -> i16 {
-        let (result, aborted) = self.serial_driver.with_mut(|driver| {
-            let result = driver.control(reference, cs_code, cs_param);
-            let aborted = if cs_code == 1 && result != NOT_OPEN_ERR {
-                driver.cancel_pending_io(reference.port)
-            } else {
-                Vec::new()
-            };
-            (result, aborted)
+        let (result, publications) = self.serial_driver.with_mut(|driver| {
+            driver.submit_control(
+                reference,
+                cs_code,
+                cs_param,
+                mode,
+                parameter_block,
+                completion_addr,
+            )
         });
-        for (parameter_block, completion_addr) in aborted {
-            bus.write_long(parameter_block + 40, 0);
-            self.pending_file_completions.push_back(
-                crate::process_context::PendingFileCompletion {
-                    parameter_block,
-                    completion_addr,
-                    result: ABORT_ERR,
-                },
-            );
-        }
+        self.serial_apply_publications(bus, publications);
         result
+    }
+
+    pub(crate) fn serial_submit_status(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+        reference: SerialRef,
+        cs_code: u16,
+        cs_param: &mut [u8; 12],
+        mode: SerialIoMode,
+        parameter_block: u32,
+        completion_addr: u32,
+    ) -> i16 {
+        let (result, publications) = self.serial_driver.with_mut(|driver| {
+            driver.submit_status(
+                reference,
+                cs_code,
+                cs_param,
+                mode,
+                parameter_block,
+                completion_addr,
+            )
+        });
+        self.serial_apply_publications(bus, publications);
+        result
+    }
+
+    pub(crate) fn serial_cancel_control(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+        reference: SerialRef,
+    ) -> i16 {
+        let (result, publications) =
+            self.serial_driver.with_mut(|driver| driver.cancel_control(reference));
+        self.serial_apply_publications(bus, publications);
+        result
+    }
+
+    pub(crate) fn serial_close_ref(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+        refnum: u16,
+    ) -> bool {
+        let (closed, publications) = self.serial_driver.with_mut(|driver| driver.close_ref(refnum));
+        self.serial_apply_publications(bus, publications);
+        closed
     }
 
     /// Read any available bytes from configured host devices and feed them
@@ -957,33 +1606,26 @@ impl super::dispatch::TrapDispatcher {
         bus: &mut crate::memory::MacMemoryBus,
     ) -> usize {
         let mut total = 0;
+        let mut publications = Vec::new();
         for port in 0..2 {
-            match self
+            let (delivered, port_publications) = self
                 .serial_driver
-                .with_mut(|driver| driver.read_host_input(port, 256))
-            {
-                Ok(data) if !data.is_empty() => {
-                    total += self.serial_receive_input(bus, port, &data);
-                }
-                Err(_) => {
-                    let pending = self
-                        .serial_driver
-                        .with_mut(|driver| driver.take_pending_read_errors(port));
-                    for (parameter_block, completion_addr, error) in pending {
-                        bus.write_long(parameter_block + 40, 0);
-                        self.pending_file_completions.push_back(
-                            crate::process_context::PendingFileCompletion {
-                                parameter_block,
-                                completion_addr,
-                                result: error,
-                            },
-                        );
-                    }
-                }
-                Ok(_) => {}
-            }
+                .with_mut(|driver| driver.poll_read(port));
+            total += delivered;
+            publications.extend(port_publications);
         }
+        let control_publications = self.serial_driver.with_mut(|driver| driver.poll_control());
+        publications.extend(control_publications);
+        self.serial_apply_publications(bus, publications);
         total
+    }
+
+    pub(crate) fn serial_poll_pending(
+        &mut self,
+        bus: &mut crate::memory::MacMemoryBus,
+    ) -> usize {
+        let publications = self.serial_driver.with_mut(|driver| driver.poll_control());
+        self.serial_apply_publications(bus, publications)
     }
 
     pub(crate) fn serial_poll_host_output(
@@ -991,22 +1633,15 @@ impl super::dispatch::TrapDispatcher {
         bus: &mut crate::memory::MacMemoryBus,
     ) -> usize {
         let mut completed = 0;
+        let mut publications = Vec::new();
         for port in 0..2 {
-            let write = self
+            let port_publications = self
                 .serial_driver
-                .with_mut(|driver| driver.poll_pending_write(port));
-            if let Some(write) = write {
-                bus.write_long(write.parameter_block + 40, write.actual_count as u32);
-                self.pending_file_completions.push_back(
-                    crate::process_context::PendingFileCompletion {
-                        parameter_block: write.parameter_block,
-                        completion_addr: write.completion_addr,
-                        result: write.result,
-                    },
-                );
-                completed += 1;
-            }
+                .with_mut(|driver| driver.poll_write(port));
+            completed += port_publications.len();
+            publications.extend(port_publications);
         }
+        self.serial_apply_publications(bus, publications);
         completed
     }
 
@@ -1018,23 +1653,31 @@ impl super::dispatch::TrapDispatcher {
         port: usize,
         bytes: &[u8],
     ) -> usize {
-        let completed = self
+        let (total, publications) = self
             .serial_driver
-            .with_mut(|driver| driver.deliver_input_to_pending_reads(port, bytes));
-        let mut total = 0;
-        for (parameter_block, buffer, completion_addr, data) in completed {
-            bus.write_bytes(buffer, &data);
-            bus.write_long(parameter_block + 40, data.len() as u32);
-            self.pending_file_completions.push_back(
-                crate::process_context::PendingFileCompletion {
-                    parameter_block,
-                    completion_addr,
-                    result: 0,
-                },
-            );
-            total += data.len();
-        }
+            .with_mut(|driver| driver.deliver_input(port, bytes));
+        self.serial_apply_publications(bus, publications);
         total
+    }
+
+    pub(crate) fn has_pending_serial_sync(&self) -> bool {
+        self.pending_serial_sync.is_some()
+    }
+
+    pub(crate) fn service_pending_serial_sync(&mut self, cpu: &mut impl CpuOps) -> bool {
+        let Some(parameter_block) = self.pending_serial_sync else {
+            return true;
+        };
+        if let Some(result) = self
+            .serial_driver
+            .with_mut(|driver| driver.take_sync_result(parameter_block))
+        {
+            self.pending_serial_sync = None;
+            cpu.write_reg(Register::D0, result as i32 as u32);
+            true
+        } else {
+            false
+        }
     }
 }
 #[cfg(all(test, unix, feature = "serial-unix"))]

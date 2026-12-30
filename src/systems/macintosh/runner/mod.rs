@@ -8011,6 +8011,22 @@ impl FixtureRunner {
                 }
             }
 
+            // A synchronous serial request parks only the foreground caller.
+            // Host polling, timers, and interrupt callbacks above continue;
+            // once the shared driver publishes the result, resume the caller
+            // at the post-trap PC with D0 set exactly once.
+            if !sound_work_only
+                && self.active_interrupt_callback.is_none()
+                && self.dispatcher.has_pending_serial_sync()
+                && !self.dispatcher.service_pending_serial_sync(&mut self.m68k.cpu)
+            {
+                if tick_cap.is_none_or(|cap| self.guest_tick() < cap) {
+                    self.advance_guest_tick();
+                    self.tick_budget = self.instructions_per_tick as i32;
+                }
+                break;
+            }
+
             // Audio mixing and interrupt callbacks continue while a synchronous
             // disposal suspends only the foreground caller.
             if !sound_work_only
@@ -15443,3 +15459,65 @@ fn load_app_generic<M: MemoryBus>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod serial_sync_runner_tests {
+    use super::*;
+    use crate::systems::macintosh::trap::serial::{
+        SerialIoDirection, SerialIoMode, SerialIoRequestSpec, SerialIoSubmit, SerialRef, SerialSide,
+    };
+
+    #[test]
+    fn serial_runner_parks_foreground_until_sync_completion() {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let program_start = 0x0001_0000u32;
+        let pb = 0x0030_0000u32;
+        let buffer = 0x0030_0100u32;
+        runner.bus.write_word(program_start, 0x4E71); // NOP
+        runner.m68k.cpu.write_reg(Register::PC, program_start);
+        runner.m68k.cpu.write_reg(Register::A7, 0x007F_FFC0);
+        runner.m68k.cpu.write_reg(Register::D0, 0xDEAD_BEEF);
+        runner.bus.fill_bytes(pb, 64, 0);
+        let (result, publications) = runner.dispatcher.serial_driver.with_mut(|driver| {
+            driver.enable_for_test();
+            assert_eq!(driver.open_channel(0, SerialSide::Output), 0);
+            driver.submit_io(SerialIoRequestSpec {
+                reference: SerialRef {
+                    port: 0,
+                    side: SerialSide::Input,
+                },
+                direction: SerialIoDirection::Read,
+                mode: SerialIoMode::Synchronous,
+                parameter_block: pb,
+                buffer,
+                request_count: 2,
+                completion_addr: 0,
+                write_bytes: Vec::new(),
+            })
+        });
+        assert_eq!(result, SerialIoSubmit::Suspended);
+        assert!(publications.is_empty());
+        runner.dispatcher.pending_serial_sync = Some(pb);
+
+        let (steps, running) = runner.run_steps(1, None);
+        assert!(running);
+        assert_eq!(
+            steps, 0,
+            "foreground must not advance while a synchronous serial request is parked"
+        );
+        assert_eq!(runner.m68k.cpu.read_reg(Register::PC), program_start);
+        assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 0xDEAD_BEEF);
+
+        runner.dispatcher.serial_receive_input(&mut runner.bus, 0, b"hi");
+        assert_eq!(runner.bus.read_bytes(buffer, 2), b"hi");
+        assert_eq!(runner.bus.read_word(pb + 16), 0);
+        assert_eq!(runner.bus.read_long(pb + 40), 2);
+
+        let (steps, running) = runner.run_steps(1, None);
+        assert!(running);
+        assert_eq!(steps, 1);
+        assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 0);
+        assert_eq!(runner.m68k.cpu.read_reg(Register::PC), program_start + 2);
+        assert_eq!(runner.dispatcher.pending_serial_sync, None);
+    }
+}

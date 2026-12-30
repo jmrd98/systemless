@@ -2383,6 +2383,9 @@ pub struct TrapDispatcher {
     /// the runner drains these one-at-a-time via advance_guest_tick().
     /// Inside Macintosh Volume II, II-384
     pub pending_delay_ticks: u32,
+    /// Foreground parameter block waiting for a synchronous serial request
+    /// completion to publish its result and resume at the post-trap PC.
+    pub(crate) pending_serial_sync: Option<u32>,
     /// Process-owned cursor image and signed visibility level.
     pub(crate) cursor_state: SharedProcessCursorState,
     /// Total number of A-line trap dispatches since emulator start.
@@ -4673,6 +4676,7 @@ impl TrapDispatcher {
             pending_hle_tick_cost: 0,
             yield_for_ui: false,
             pending_delay_ticks: 0,
+            pending_serial_sync: None,
             cursor_state: SharedProcessCursorState::default(),
             trap_count: 0,
             game_trap_count: 0,

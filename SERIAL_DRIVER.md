@@ -60,10 +60,11 @@ Status: working design note for branch `feature/serial-driver` (fork `origin`).
   `PBKillIOSync`, `PBKillIOAsync`, and `PBKillIOImmed` map to the synchronous
   serial cancellation path (`PpcImportDispatcherTarget::PBKillIO`), while
   `PBControlAsync` and `PBStatusAsync` have distinct dispatcher targets from
-  `PBControl`/`PBControlSync` and `PBStatus`/`PBStatusSync`. Async control/
-  status completion semantics are not implemented by this checkpoint; it
-  retains synchronous control/status result publication while classifying
-  the async imports distinctly by symbol.
+  `PBControl`/`PBControlSync` and `PBStatus`/`PBStatusSync`. Task-003
+  implements the async control/status contract: both return `noErr` with
+  `ioResult = 1`, preserve the completion pointer, and complete exactly once
+  later with the final OSErr and `csParam`/status output; synchronous forms
+  keep direct result publication.
 - `SerGetBuf` is declared `OSErr SerGetBuf(short refNum, long *count)` in
   Universal Interfaces 3.6 `Serial.h` and System 7.1 `Serial.h`/`Serial.p`.
   System 7.1 `OSTraps.a` implements it as InterfaceLib glue that builds a
@@ -80,6 +81,71 @@ Status: working design note for branch `feature/serial-driver` (fork `origin`).
 - PPC serial opening is through `OpenDriver(name, &refNum)`; PPC `PBOpen`
   remains the File Manager open path and does not open serial devices.
 
+
+## Request, completion, and cancellation semantics (2026-12-30)
+
+Task-003 centralizes the CPU-independent request lifecycle in
+`src/systems/macintosh/trap/serial.rs`. The 68K trap adapters and the PowerPC
+import adapters only translate registers, guest memory, and parameter blocks
+into `SerialIoRequestSpec`/control/status requests, then apply the returned
+`SerialPublication` descriptors (guest buffer bytes, `ioActCount`, `ioResult`,
+`ioCompletion` clearing, `csParam`, and completion-callback addresses) through
+their own memory APIs. Shared state holds the per-direction FIFO pending
+queues (with async/sync mode, accumulated read bytes, and unwritten write
+suffix), pending async control/status completions, and per-parameter-block
+synchronous wait results.
+
+- **Synchronous PBRead/PBWrite.** Synchronous requests wait for the full
+  `ioReqCount` rather than returning `readErr` on empty input or a short count.
+  A sufficiently satisfiable request (buffered input, writable output, or
+  zero length) completes inline with `noErr` and `ioActCount == ioReqCount`
+  (zero for zero-length requests) and clears any stale nonzero `ioCompletion`.
+  A request that cannot complete immediately enters the shared FIFO behind
+  earlier queued requests. On 68K the trap leaves the CPU PC at the post-trap
+  return address and records `TrapDispatcher::pending_serial_sync`; the runner
+  keeps polling host input/output, timers, and interrupt callbacks, and
+  resumes the foreground caller with `D0` set only after the shared driver
+  publishes the final parameter-block results. On PowerPC the import returns
+  `PpcImportAction::Yield(u64::MAX)` while parked and re-dispatches at the
+  import slot, returning the final OSErr once the shared result is ready.
+  Both paths resume exactly once at the post-trap/import return PC without
+  blocking the host emulator thread.
+- **Async classification and completion.** Async is classified from the trap
+  variant on 68K and from the imported symbol on PowerPC (`PBRead`/
+  `PBReadSync`/`PBReadAsync`, `PBWrite`/`PBWriteSync`/`PBWriteAsync`, and
+  `PBControl`/`PBControlAsync`, `PBStatus`/`PBStatusAsync`), never from
+  `ioCompletion`. Every queued async request returns `noErr` with
+  `ioResult = 1` even when immediately satisfiable, preserves the completion
+  pointer, and completes exactly once later. A nonzero completion pointer
+  queues a completion callback; a NULL completion publishes the final
+  `ioResult`/`ioActCount` and bytes/status data with no callback. Queued error
+  completions preserve the completion pointer and do not return the final
+  error synchronously.
+- **Transport progress.** Pending reads accumulate bytes in FIFO order until
+  the head request's full count is satisfied; surplus input stays buffered or
+  flows to the next queued request. Pending writes retain their unwritten
+  suffix and transfer sequentially until each request is fully written. Host
+  `WouldBlock`/`Interrupted` is backpressure (no guest completion/error);
+  genuine host errors complete with `readErr`/`writErr` and the bytes actually
+  transferred so far in `ioActCount`.
+- **Cancellation.** `PBControl` csCode 1, 68K `PBKillIO`, and PowerPC
+  `KillIO`/`PBKillIOSync`/`PBKillIOAsync`/`PBKillIOImmed` all route through
+  the shared cancellation helper. On a successful control result all pending
+  read/write requests complete once with `abortErr` and zero count; on a host
+  flush failure (`controlErr`) the pending queues remain intact and no
+  completions are delivered (Inside Macintosh: Devices). PowerPC `PBControl`
+  csCode 1 now routes through the same cancellation path as 68K.
+- **Task-004 continuation.** The shared transport progress above is already
+  in place; Task-004 completes the remaining deterministic regression
+  coverage (multiple queued write FIFO ordering, full-duplex independent
+  progress, partial-read accumulation across polls, `WouldBlock`/`Interrupted`
+  retry, genuine-error actual counts, and bounded PTY synchronization) and
+  finalizes the combined Task-003/004 review checkpoint.
+
+Task-003 verification at this checkpoint:
+`cargo test --locked --lib --features test-support,serial-unix --profile dev -- serial`
+passed 74 tests with 0 failures (9,266 filtered out), including the consolidated
+PPC async-write coverage and a runner-level 68K parking/resume check.
 
 ## Comparative audit (2026-12-29)
 
@@ -288,14 +354,29 @@ and reports `controlErr` where the host backend cannot apply it.
 
 ### Data path and completions
 
-- `PBRead`/`PBWrite` issue one host read/write per request; completion reports
-  the actual byte count, which may be less than `ioReqCount` for a partial host
-  read/write.
-- Read/write errors complete with `readErr` / `writErr` and zero byte count.
-- Asynchronous requests complete exactly once; callers must not rely on
-  `ioActCount` changing before completion.
-- `KillIO` before completion returns `abortErr` with zero byte count, clears
-  pending state, and suppresses late completions.
+- `PBRead`/`PBWrite` progress pending requests in per-direction FIFO order.
+  Pending reads accumulate host bytes until the head request's full
+  `ioReqCount` is available; pending writes retain their unwritten suffix and
+  transfer until the full count is written. A successful request completes
+  only with `ioActCount == ioReqCount`; partial host progress and
+  `WouldBlock`/`Interrupted` are backpressure, not short completions or
+  `readErr`/`writErr`.
+- Genuine host errors complete with `readErr` / `writErr` and report bytes
+  actually transferred so far in `ioActCount` (zero when none were
+  transferred).
+- Asynchronous requests always queue and return `noErr` with `ioResult = 1`,
+  even when immediately satisfiable, preserve the completion pointer, and
+  complete exactly once later (callback when nonzero, otherwise final
+  `ioResult`/`ioActCount` publication without a callback).
+- Synchronous requests complete inline when sufficient buffered input or
+  writable output capacity exists (zero-length requests immediately with zero
+  count), otherwise enter the FIFO and park guest execution without blocking
+  the host emulator thread until completion, error, or abort.
+- `KillIO`/`PBControl` csCode 1 on a successful driver control completes all
+  pending read/write requests once with `abortErr` and zero count, clears
+  pending state, and suppresses late completions. On a host flush failure
+  (`controlErr`) the pending queues remain intact and no completions are
+  delivered.
 - Full-duplex: one pending read and one pending write may progress
   independently on the same channel.
 - `SerSetBuf` need not implement a 64-byte guest buffer; do not assert buffer

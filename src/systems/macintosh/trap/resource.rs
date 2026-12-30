@@ -23,6 +23,10 @@ use std::sync::OnceLock;
 use super::dispatch::{
     raw_trap_route, selector_operation_route, OsRoutineVariant, SelectorOperationRoute,
 };
+use super::serial::{
+    request_mode_for_parameter_block_trap, SerialIoDirection, SerialIoMode, SerialIoRequestSpec,
+    SerialIoSubmit,
+};
 
 static TRACE_MENU_PICT: OnceLock<bool> = OnceLock::new();
 static TRACE_FSSPEC: OnceLock<bool> = OnceLock::new();
@@ -4235,10 +4239,8 @@ impl super::TrapDispatcher {
             // Files 1992, 2-84, 2-121 to 2-122, 2-238
             (false, 0x02) => {
                 let pb = cpu.read_reg(Register::A0);
-                let async_call = matches!(
-                    raw_trap_route(self.current_trap_word).os_routine_variant,
-                    OsRoutineVariant::ParameterBlockAsynchronous
-                );
+                let async_call = request_mode_for_parameter_block_trap(self.current_trap_word, 0x02)
+                    == SerialIoMode::Asynchronous;
                 let completion_addr = bus.read_long(pb + 12);
                 let ref_num = bus.read_word(pb + 24);
                 let buffer = bus.read_long(pb + 32);
@@ -4333,75 +4335,33 @@ impl super::TrapDispatcher {
                     self.serial_driver.with_ref(|driver| driver.ref_info(ref_num))
                 {
                     self.recent_file_read = None;
-                    if !self
-                        .serial_driver
-                        .with_ref(|driver| driver.output_open(reference.port))
-                    {
-                        bus.write_word(pb + 16, (-28i16) as u16); // notOpenErr
-                        bus.write_long(pb + 40, 0);
-                        cpu.write_reg(Register::D0, (-28i32) as u32);
-                        return Some(Ok(()));
-                    }
-                    let bytes = self
-                        .serial_driver
-                        .with_mut(|driver| driver.take_input(reference.port, request_count));
-                    match bytes {
-                        Err(err) => {
-                            bus.write_long(pb + 40, 0);
-                            if async_call {
-                                self.pending_file_completions.push_back(
-                                    crate::process_context::PendingFileCompletion {
-                                        parameter_block: pb,
-                                        completion_addr,
-                                        result: err,
-                                    },
-                                );
-                                bus.write_word(pb + 16, 1);
-                                cpu.write_reg(Register::D0, 0);
-                            } else {
-                                bus.write_word(pb + 16, err as u16);
-                                bus.write_long(pb + 12, 0);
-                                cpu.write_reg(Register::D0, err as i32 as u32);
-                            }
+                    let mode = if async_call {
+                        SerialIoMode::Asynchronous
+                    } else {
+                        SerialIoMode::Synchronous
+                    };
+                    let submit = self.serial_submit_io(
+                        bus,
+                        SerialIoRequestSpec {
+                            reference,
+                            direction: SerialIoDirection::Read,
+                            mode,
+                            parameter_block: pb,
+                            buffer,
+                            request_count,
+                            completion_addr,
+                            write_bytes: Vec::new(),
+                        },
+                    );
+                    match submit {
+                        SerialIoSubmit::Completed(result) => {
+                            cpu.write_reg(Register::D0, result as i32 as u32);
                         }
-                        Ok(bytes) if bytes.is_empty() && request_count > 0 && async_call => {
-                            self.serial_driver.with_mut(|driver| {
-                                driver.queue_read(
-                                    reference.port,
-                                    pb,
-                                    buffer,
-                                    request_count,
-                                    completion_addr,
-                                );
-                            });
-                            bus.write_long(pb + 40, 0);
-                            bus.write_word(pb + 16, 1);
+                        SerialIoSubmit::Suspended => {
+                            self.pending_serial_sync = Some(pb);
+                        }
+                        SerialIoSubmit::Queued => {
                             cpu.write_reg(Register::D0, 0);
-                        }
-                        Ok(bytes) if bytes.is_empty() && request_count > 0 => {
-                            bus.write_long(pb + 40, 0);
-                            bus.write_word(pb + 16, -19i16 as u16); // readErr
-                            bus.write_long(pb + 12, 0);
-                            cpu.write_reg(Register::D0, -19i32 as u32);
-                        }
-                        Ok(bytes) => {
-                            bus.write_bytes(buffer, &bytes);
-                            bus.write_long(pb + 40, bytes.len() as u32);
-                            if async_call {
-                                self.pending_file_completions.push_back(
-                                    crate::process_context::PendingFileCompletion {
-                                        parameter_block: pb,
-                                        completion_addr,
-                                        result: 0,
-                                    },
-                                );
-                                bus.write_word(pb + 16, 1);
-                                cpu.write_reg(Register::D0, 0);
-                            } else {
-                                bus.write_word(pb + 16, 0);
-                                bus.write_long(pb + 12, 0);
-                                cpu.write_reg(Register::D0, 0);
-                            }
                         }
                     }
                     return Some(Ok(()));
@@ -4442,10 +4402,8 @@ impl super::TrapDispatcher {
             // FSWrite ($A003): Writes to output_dir or VFS
             (false, 0x03) => {
                 let pb = cpu.read_reg(Register::A0);
-                let async_call = matches!(
-                    raw_trap_route(self.current_trap_word).os_routine_variant,
-                    OsRoutineVariant::ParameterBlockAsynchronous
-                );
+                let async_call = request_mode_for_parameter_block_trap(self.current_trap_word, 0x03)
+                    == SerialIoMode::Asynchronous;
                 let completion_addr = bus.read_long(pb + 12);
                 let ref_num = bus.read_word(pb + 24);
                 let buffer = bus.read_long(pb + 32);
@@ -4474,49 +4432,34 @@ impl super::TrapDispatcher {
                 if let Some(reference) =
                     self.serial_driver.with_ref(|driver| driver.ref_info(ref_num))
                 {
-                    let output_open = self
-                        .serial_driver
-                        .with_ref(|driver| driver.output_open(reference.port));
-                    if async_call && output_open {
-                        let bytes = bus.read_bytes(buffer, request_count);
-                        self.serial_driver.with_mut(|driver| {
-                            driver.queue_pending_write(
-                                reference.port,
-                                pb,
-                                completion_addr,
-                                bytes,
-                            )
-                        });
-                        bus.write_long(pb + 40, 0);
-                        bus.write_word(pb + 16, 1);
-                        cpu.write_reg(Register::D0, 0);
+                    let bytes = bus.read_bytes(buffer, request_count);
+                    let mode = if async_call {
+                        SerialIoMode::Asynchronous
                     } else {
-                        let result = if output_open {
-                            let bytes = bus.read_bytes(buffer, request_count);
-                            self.serial_driver
-                                .with_mut(|driver| driver.write_output(reference.port, &bytes))
-                        } else {
-                            Err(-28)
-                        };
-                        let (err, actual_count) = match result {
-                            Ok(written) => (0, written),
-                            Err(err) => (err, 0),
-                        };
-                        bus.write_long(pb + 40, actual_count as u32);
-                        if async_call {
-                            self.pending_file_completions.push_back(
-                                crate::process_context::PendingFileCompletion {
-                                    parameter_block: pb,
-                                    completion_addr,
-                                    result: err,
-                                },
-                            );
-                            bus.write_word(pb + 16, 1);
+                        SerialIoMode::Synchronous
+                    };
+                    let submit = self.serial_submit_io(
+                        bus,
+                        SerialIoRequestSpec {
+                            reference,
+                            direction: SerialIoDirection::Write,
+                            mode,
+                            parameter_block: pb,
+                            buffer,
+                            request_count,
+                            completion_addr,
+                            write_bytes: bytes,
+                        },
+                    );
+                    match submit {
+                        SerialIoSubmit::Completed(result) => {
+                            cpu.write_reg(Register::D0, result as i32 as u32);
+                        }
+                        SerialIoSubmit::Suspended => {
+                            self.pending_serial_sync = Some(pb);
+                        }
+                        SerialIoSubmit::Queued => {
                             cpu.write_reg(Register::D0, 0);
-                        } else {
-                            bus.write_word(pb + 16, err as u16);
-                            bus.write_long(pb + 12, 0);
-                            cpu.write_reg(Register::D0, err as i32 as u32);
                         }
                     }
                     return Some(Ok(()));
@@ -4619,20 +4562,7 @@ impl super::TrapDispatcher {
                     false
                 };
                 let closed_resource_file = self.close_resource_file_refnum(bus, ref_num);
-                let (closed_serial, pending_reads) = self
-                    .serial_driver
-                    .with_mut(|driver| driver.close_ref(ref_num));
-                for (parameter_block, completion_addr) in pending_reads {
-                    bus.write_word(parameter_block + 16, (-27i16) as u16);
-                    bus.write_long(parameter_block + 40, 0);
-                    self.pending_file_completions.push_back(
-                        crate::process_context::PendingFileCompletion {
-                            parameter_block,
-                            completion_addr,
-                            result: -27,
-                        },
-                    );
-                }
+                let closed_serial = self.serial_close_ref(bus, ref_num);
                 let err: i16 = if closed_file || closed_resource_file || closed_serial {
                     0
                 } else if self.synthetic_drivers.remove(&ref_num).is_some() {
@@ -5185,8 +5115,7 @@ impl super::TrapDispatcher {
                         .serial_driver
                         .with_ref(|driver| driver.ref_info(io_ref_num))
                     {
-                        let mut cs_param = [0u8; 12];
-                        result = self.serial_control(bus, reference, 1, &mut cs_param);
+                        result = self.serial_cancel_control(bus, reference);
                     }
                 }
                 bus.write_word(pb + 16, result as u16);

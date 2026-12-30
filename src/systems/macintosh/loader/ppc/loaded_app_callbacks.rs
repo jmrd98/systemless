@@ -13,72 +13,69 @@ const PPC_TIMER_MAX_FIRINGS_PER_TICK: u32 = 64;
 impl PpcLoadedApp {
     pub(crate) fn serial_poll_host_input(&mut self) -> usize {
         let mut total = 0;
+        let mut publications = Vec::new();
         for port in 0..2 {
-            match self
+            let (delivered, port_publications) = self
                 .process_file_system
                 .serial_driver
-                .with_mut(|driver| driver.read_host_input(port, 256))
-            {
-                Ok(bytes) => total += self.serial_receive_input(port, &bytes),
-                Err(_error) => {
-                    let pending = self
-                        .process_file_system
-                        .serial_driver
-                        .with_mut(|driver| driver.take_pending_read_errors(port));
-                    for (parameter_block, completion, error) in pending {
-                        let _ = self.memory.write_u32_be(parameter_block + 40, 0);
-                        let _ = self
-                            .memory
-                            .write_u16_be(parameter_block + 16, error as u16);
-                        self.pending_file_completions
-                            .push_back((parameter_block, completion));
-                    }
-                }
-            }
+                .with_mut(|driver| driver.poll_read(port));
+            total += delivered;
+            publications.extend(port_publications);
         }
+        let control_publications = self
+            .process_file_system
+            .serial_driver
+            .with_mut(|driver| driver.poll_control());
+        publications.extend(control_publications);
+        super::dispatch_files::ppc_apply_serial_publications(
+            &mut self.memory,
+            &mut self.pending_file_completions,
+            publications,
+        );
         total
+    }
+
+    pub(crate) fn serial_poll_pending(&mut self) -> usize {
+        let publications = self
+            .process_file_system
+            .serial_driver
+            .with_mut(|driver| driver.poll_control());
+        super::dispatch_files::ppc_apply_serial_publications(
+            &mut self.memory,
+            &mut self.pending_file_completions,
+            publications,
+        )
     }
 
     pub(crate) fn serial_poll_host_output(&mut self) -> usize {
         let mut completed = 0;
+        let mut publications = Vec::new();
         for port in 0..2 {
-            let write = self
+            let port_publications = self
                 .process_file_system
                 .serial_driver
-                .with_mut(|driver| driver.poll_pending_write(port));
-            if let Some(write) = write {
-                let _ = self
-                    .memory
-                    .write_u32_be(write.parameter_block + 40, write.actual_count as u32);
-                let _ = self
-                    .memory
-                    .write_u16_be(write.parameter_block + 16, write.result as u16);
-                self.pending_file_completions
-                    .push_back((write.parameter_block, write.completion_addr));
-                completed += 1;
-            }
+                .with_mut(|driver| driver.poll_write(port));
+            completed += port_publications.len();
+            publications.extend(port_publications);
         }
+        super::dispatch_files::ppc_apply_serial_publications(
+            &mut self.memory,
+            &mut self.pending_file_completions,
+            publications,
+        );
         completed
     }
 
     pub(crate) fn serial_receive_input(&mut self, port: usize, bytes: &[u8]) -> usize {
-        let completed = self
+        let (total, publications) = self
             .process_file_system
             .serial_driver
-            .with_mut(|driver| driver.deliver_input_to_pending_reads(port, bytes));
-        let mut total = 0;
-        for (parameter_block, buffer, completion, data) in completed {
-            for (offset, byte) in data.iter().copied().enumerate() {
-                let _ = self.memory.write_u8(buffer + offset as u32, byte);
-            }
-            let _ = self
-                .memory
-                .write_u32_be(parameter_block + 40, data.len() as u32);
-            let _ = self.memory.write_u16_be(parameter_block + 16, 0);
-            self.pending_file_completions
-                .push_back((parameter_block, completion));
-            total += data.len();
-        }
+            .with_mut(|driver| driver.deliver_input(port, bytes));
+        super::dispatch_files::ppc_apply_serial_publications(
+            &mut self.memory,
+            &mut self.pending_file_completions,
+            publications,
+        );
         total
     }
 

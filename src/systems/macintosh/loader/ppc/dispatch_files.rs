@@ -1,5 +1,9 @@
 use super::*;
 use crate::process_context::{process_hfs_dir_id, process_volume_dir_id};
+use crate::trap::serial::{
+    request_mode_for_import, SerialIoDirection, SerialIoMode, SerialIoRequestSpec, SerialIoSubmit,
+    SerialPublication, SerialSyncResume,
+};
 
 pub(super) struct PpcFileDispatchContext<'a> {
     pub(super) binding: &'a PpcImportBinding,
@@ -34,113 +38,88 @@ pub(super) struct PpcFileDispatchContext<'a> {
     pub(super) application_working_directory_ref_num: &'a mut i16,
 }
 
-fn ppc_serial_pb_read(
-    pb: u32,
+pub(super) fn ppc_apply_serial_publications(
     memory: &mut PpcSectionMem,
-    serial_driver: &crate::process_context::SharedProcessValue<
-        crate::trap::serial::SerialDriverState,
-    >,
-    reference: crate::trap::serial::SerialRef,
-) -> i16 {
-    let opened = serial_driver.with_ref(|driver| driver.output_open(reference.port));
-    let mut pending = false;
-    let result = if !opened {
-        -28
-    } else {
-        let buffer = memory.read_u32_be(pb + 32).unwrap_or(0);
-        let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
-        if request == 0 {
-            let _ = memory.write_u32_be(pb + 40, 0);
-            0
-        } else {
-            match serial_driver.with_mut(|driver| driver.take_input(reference.port, request)) {
-                Err(err) => {
-                    let _ = memory.write_u32_be(pb + 40, 0);
-                    err
-                }
-                Ok(bytes) if bytes.is_empty() => {
-                    let completion_addr = memory.read_u32_be(pb + 12).unwrap_or(0);
-                    if completion_addr == 0 {
-                        let _ = memory.write_u32_be(pb + 40, 0);
-                        -19
-                    } else {
-                        serial_driver.with_mut(|driver| {
-                            driver.queue_read(reference.port, pb, buffer, request, completion_addr);
-                        });
-                        pending = true;
-                        let _ = memory.write_u32_be(pb + 40, 0);
-                        0
-                    }
-                }
-                Ok(bytes) => {
-                    for (index, byte) in bytes.iter().enumerate() {
-                        let _ = memory.write_u8(buffer + index as u32, *byte);
-                    }
-                    let _ = memory.write_u32_be(pb + 40, bytes.len() as u32);
-                    0
-                }
-            }
+    pending_file_completions: &mut VecDeque<(u32, u32)>,
+    publications: Vec<SerialPublication>,
+) -> usize {
+    let mut callbacks = 0;
+    for publication in publications {
+        if !publication.buffer_bytes.is_empty() {
+            let _ = memory.write_bytes(publication.buffer, &publication.buffer_bytes);
         }
-    };
-    let _ = memory.write_u16_be(pb + 16, if pending { 1 } else { result as u16 });
-    if !pending {
-        let _ = memory.write_u32_be(pb + 12, 0);
+        if let Some(actual) = publication.io_act_count {
+            let _ = memory.write_u32_be(publication.parameter_block + 40, actual as u32);
+        }
+        if let Some(cs_param) = publication.cs_param {
+            let _ = memory.write_bytes(publication.parameter_block + 28, &cs_param);
+        }
+        let _ = memory.write_u16_be(
+            publication.parameter_block + 16,
+            publication.io_result as u16,
+        );
+        if publication.clear_completion {
+            let _ = memory.write_u32_be(publication.parameter_block + 12, 0);
+        }
+        if publication.callback_addr != 0 {
+            pending_file_completions.push_back((publication.parameter_block, publication.callback_addr));
+            callbacks += 1;
+        }
     }
-    result
+    callbacks
 }
 
-fn ppc_serial_pb_write(
+fn ppc_serial_pb_io(
     pb: u32,
     memory: &mut PpcSectionMem,
     serial_driver: &crate::process_context::SharedProcessValue<
         crate::trap::serial::SerialDriverState,
     >,
     reference: crate::trap::serial::SerialRef,
-    asynchronous: bool,
+    direction: SerialIoDirection,
+    mode: SerialIoMode,
     pending_file_completions: &mut VecDeque<(u32, u32)>,
-) -> i16 {
-    let completion_addr = memory.read_u32_be(pb + 12).unwrap_or(0);
-    let opened = serial_driver.with_ref(|driver| driver.output_open(reference.port));
-    if asynchronous && opened {
-        let buffer = memory.read_u32_be(pb + 32).unwrap_or(0);
-        let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
-        let bytes: Vec<u8> = (0..request)
-            .filter_map(|index| memory.read_u8(buffer + index as u32))
-            .collect();
-        serial_driver.with_mut(|driver| {
-            driver.queue_pending_write(reference.port, pb, completion_addr, bytes)
-        });
-        let _ = memory.write_u32_be(pb + 40, 0);
-        let _ = memory.write_u16_be(pb + 16, 1);
-        return 0;
-    }
-
-    let result = if !opened {
-        -28
-    } else {
-        let buffer = memory.read_u32_be(pb + 32).unwrap_or(0);
-        let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
-        let bytes: Vec<u8> = (0..request)
-            .filter_map(|index| memory.read_u8(buffer + index as u32))
-            .collect();
-        match serial_driver.with_mut(|driver| driver.write_output(reference.port, &bytes)) {
-            Ok(written) => {
-                let _ = memory.write_u32_be(pb + 40, written as u32);
-                0
+) -> PpcImportAction {
+    if mode == SerialIoMode::Synchronous {
+        match serial_driver.with_mut(|driver| driver.sync_resume_state(pb)) {
+            SerialSyncResume::Ready(result) => {
+                return PpcImportAction::Return(ppc_i16_result(result));
             }
-            Err(_err) => {
-                let _ = memory.write_u32_be(pb + 40, 0);
-                -20
+            SerialSyncResume::Pending => return PpcImportAction::Yield(u64::MAX),
+            SerialSyncResume::None => {}
+        }
+    }
+    let buffer = memory.read_u32_be(pb + 32).unwrap_or(0);
+    let request = memory.read_u32_be(pb + 36).unwrap_or(0) as usize;
+    let completion_addr = memory.read_u32_be(pb + 12).unwrap_or(0);
+    let write_bytes = if direction == SerialIoDirection::Write {
+        let mut bytes = Vec::with_capacity(request);
+        for index in 0..request {
+            if let Some(byte) = memory.read_u8(buffer.wrapping_add(index as u32)) {
+                bytes.push(byte);
             }
         }
-    };
-    let _ = memory.write_u16_be(pb + 16, result as u16);
-    if asynchronous {
-        pending_file_completions.push_back((pb, completion_addr));
-        0
+        bytes
     } else {
-        let _ = memory.write_u32_be(pb + 12, 0);
-        result
+        Vec::new()
+    };
+    let (submit, publications) = serial_driver.with_mut(|driver| {
+        driver.submit_io(SerialIoRequestSpec {
+            reference,
+            direction,
+            mode,
+            parameter_block: pb,
+            buffer,
+            request_count: request,
+            completion_addr,
+            write_bytes,
+        })
+    });
+    ppc_apply_serial_publications(memory, pending_file_completions, publications);
+    match submit {
+        SerialIoSubmit::Completed(result) => PpcImportAction::Return(ppc_i16_result(result)),
+        SerialIoSubmit::Suspended => PpcImportAction::Yield(u64::MAX),
+        SerialIoSubmit::Queued => PpcImportAction::Return(ppc_i16_result(PPC_NO_ERR)),
     }
 }
 
@@ -200,14 +179,10 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
                     })
                 })
             {
-                let (closed, pending_pbs) =
+                let (closed, publications) =
                     serial_driver.with_mut(|driver| driver.close_ref(refnum));
                 let result = if closed { PPC_NO_ERR } else { -28 };
-                for (pending_pb, completion) in pending_pbs {
-                    let _ = memory.write_u16_be(pending_pb + 16, (-27i16) as u16);
-                    let _ = memory.write_u32_be(pending_pb + 40, 0);
-                    pending_file_completions.push_back((pending_pb, completion));
-                }
+                ppc_apply_serial_publications(memory, pending_file_completions, publications);
                 let _ = memory.write_u16_be(pb + 16, result as u16);
                 let _ = memory.write_u32_be(pb + 12, 0);
                 return Some(PpcImportAction::Return(ppc_i16_result(result)));
@@ -235,8 +210,17 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
                 .and_then(|p| memory.read_u16_be(p))
                 .and_then(|refnum| serial_driver.with_ref(|driver| driver.ref_info(refnum)))
             {
-                let result = ppc_serial_pb_read(pb, memory, serial_driver, reference);
-                return Some(PpcImportAction::Return(ppc_i16_result(result)));
+                let mode = request_mode_for_import(&binding.symbol_name, "PBReadAsync");
+                let action = ppc_serial_pb_io(
+                    pb,
+                    memory,
+                    serial_driver,
+                    reference,
+                    SerialIoDirection::Read,
+                    mode,
+                    pending_file_completions,
+                );
+                return Some(action);
             }
             let result = ppc_pb_read(cpu, memory, files, vfs_files);
             if std::env::var_os("SYSTEMLESS_PPC_FILE_TRACE").is_some() {
@@ -265,15 +249,17 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
                 .and_then(|p| memory.read_u16_be(p))
                 .and_then(|refnum| serial_driver.with_ref(|driver| driver.ref_info(refnum)))
             {
-                let result = ppc_serial_pb_write(
+                let mode = request_mode_for_import(&binding.symbol_name, "PBWriteAsync");
+                let action = ppc_serial_pb_io(
                     pb,
                     memory,
                     serial_driver,
                     reference,
-                    binding.symbol_name == "PBWriteAsync",
+                    SerialIoDirection::Write,
+                    mode,
                     pending_file_completions,
                 );
-                return Some(PpcImportAction::Return(ppc_i16_result(result)));
+                return Some(action);
             }
             Some(PpcImportAction::Return(ppc_i16_result(ppc_pb_write(
                 cpu,
