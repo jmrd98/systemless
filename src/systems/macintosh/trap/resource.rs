@@ -4184,9 +4184,10 @@ impl super::TrapDispatcher {
                     if let Some((port, side)) =
                         self.serial_driver.with_ref(|driver| driver.configured_name(&filename))
                     {
-                        let open_result = self
-                            .serial_driver
-                            .with_mut(|driver| driver.open_channel(port, side));
+                        let (open_result, refnum) = self.serial_driver.with_mut(|driver| {
+                            let open_result = driver.open_channel(port, side);
+                            (open_result, driver.driver_refnum(port, side))
+                        });
                         if open_result != 0 {
                             bus.write_word(pb + 24, 0);
                             bus.write_word(pb + 16, open_result as u16);
@@ -4196,15 +4197,13 @@ impl super::TrapDispatcher {
                                 filename
                             );
                         } else {
-                            let refnum = self.allocate_process_file_refnum();
-                            self.serial_driver
-                                .with_mut(|driver| driver.open_ref(refnum, port, side));
+                            let refnum = refnum.expect("configured serial entry has a driver ref");
                             bus.write_word(pb + 24, refnum);
                             bus.write_word(pb + 16, 0);
                             cpu.write_reg(Register::D0, 0);
                             eprintln!(
                                 "[TRAP] PBOpen -> serial driver refnum={} name=\"{}\"",
-                                refnum, filename
+                                refnum as i16, filename
                             );
                         }
                     } else {
@@ -4256,7 +4255,13 @@ impl super::TrapDispatcher {
                     );
                 }
 
-                if (ref_num as i16) < 0 && !self.synthetic_drivers.contains_key(&ref_num) {
+                if (ref_num as i16) < 0
+                    && !self.synthetic_drivers.contains_key(&ref_num)
+                    && self
+                        .serial_driver
+                        .with_ref(|driver| driver.ref_info(ref_num))
+                        .is_none()
+                {
                     // A negative refnum is a Device Manager call. The ROM's
                     // IORWCS maps the unit before it queues anything; an
                     // empty or out-of-range unit returns badUnitErr in D0 and
@@ -4416,7 +4421,9 @@ impl super::TrapDispatcher {
                 );
 
                 let signed_ref_num = ref_num as i16;
-                if signed_ref_num < 0 {
+                let serial_reference =
+                    self.serial_driver.with_ref(|driver| driver.ref_info(ref_num));
+                if serial_reference.is_none() && signed_ref_num < 0 {
                     let result =
                         self.write_device_driver(bus, signed_ref_num, buffer, request_count);
                     let (err, actual_count) = match result {
@@ -4429,9 +4436,7 @@ impl super::TrapDispatcher {
                     return Some(Ok(()));
                 }
 
-                if let Some(reference) =
-                    self.serial_driver.with_ref(|driver| driver.ref_info(ref_num))
-                {
+                if let Some(reference) = serial_reference {
                     let bytes = bus.read_bytes(buffer, request_count);
                     let mode = if async_call {
                         SerialIoMode::Asynchronous

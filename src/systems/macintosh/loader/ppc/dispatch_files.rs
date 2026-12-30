@@ -158,6 +158,15 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
 
     match binding.dispatcher_target {
         PpcImportDispatcherTarget::FSClose => {
+            let refnum = cpu.gpr[3] as u16;
+            if let Some(refnum) = serial_driver.with_ref(|driver| {
+                driver.ref_info(refnum).map(|_| refnum)
+            }) {
+                let (_, publications) =
+                    serial_driver.with_mut(|driver| driver.close_ref(refnum));
+                ppc_apply_serial_publications(memory, pending_file_completions, publications);
+                return Some(PpcImportAction::Return(ppc_i16_result(PPC_NO_ERR)));
+            }
             Some(PpcImportAction::Return(ppc_i16_result(ppc_fs_close(
                 cpu,
                 memory,

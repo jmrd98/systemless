@@ -168,6 +168,82 @@ full-duplex independent progress, PTY hangup and `/dev/full` genuine errors with
 actual counts, host `WouldBlock`/`Interrupted` retry, and single-poll host input
 draining. Existing Linux termios configuration/control tests remain intact.
 
+## Driver identity and port lifecycle (2026-12-30)
+
+Task-005 replaces per-open File-Manager-style positive serial references with
+canonical Device Manager driver references and makes each serial driver entry's
+logical open state explicit:
+
+- **Canonical driver references.** Each configured serial driver entry has a
+  stable negative reference number formed as the 16-bit complement of its
+  assigned unit number: `.AOut`/unit 1, `.AIn`/unit 2, `.BOut`/unit 4, and
+  `.BIn`/unit 5. Unit 3 is reserved for the classic Sound Driver (`-4`), so
+  serial references never collide with that special case. References are not
+  allocated per open, stored in `synthetic_drivers`, or reference-counted.
+  `PBOpen` (68K) and `OpenDriver` (PPC) return the same canonical reference
+  on repeated opens and after close/reopen. Tests use the returned reference
+  rather than hardcoding values. Legacy unconfigured `.AIn`/`.AOut` 68K opens
+  keep their existing positive synthetic-driver behavior; configured entries
+  never fall back to that synthetic path.
+- **Independent logical open state.** Each port records `input_open`
+  separately from `output_open`. Repeated output open on an already-open
+  channel returns `noErr` and the same reference without reopening/reinitializing
+  the host channel; repeated input open returns the same input reference
+  without side effects. A configured channel still requires the output side to
+  be open for reads, writes, control, and status, so operations on a valid but
+  closed side (including a closed input entered while output remains open)
+  return `notOpenErr` (`-28`). The absent-unit async read regression remains:
+  an unknown negative reference such as `-1` with no configured serial entry
+  returns `badUnitErr` with no completion.
+- **Output close.** Closing the output entry tears down the open host channel
+  and drops its `File` state, clears buffered input/output and the read-error
+  latch, cancels all pending reads and writes exactly once with `abortErr`
+  (`-27`) and zero count, and drains them so late host/peer progress cannot
+  produce another completion. A repeated close on an already-closed output side
+  returns `noErr` with no side effects. Reopening returns the same canonical
+  reference and a clean channel (no stale pending requests, buffered input, or
+  read-error latch).
+- **Input close.** Closing the input entry clears only that entry's logical
+  open state, discards its buffered input/read-error state, and cancels pending
+  reads submitted on that input entry exactly once with `abortErr` and zero
+  count. It leaves the shared host channel, host `File`, output driver state,
+  and pending writes intact; subsequent I/O/control/status through the closed
+  input entry returns `notOpenErr`. Closing an already-closed input side
+  returns `noErr` without side effects. Unknown non-serial references retain
+  their existing dispatch errors.
+- **Process/shared-state attachment.** `ProcessFileSystemState::merge_from`
+  now merges `serial_driver` state rather than silently dropping a configured
+  source. Attaching one file system with serial configuration into a default
+  process context transfers that configuration; attaching a second default
+  adapter shares the same serial allocation. Both the 68K dispatcher and PPC
+  loader therefore observe the configured `.AIn`/`.AOut`/`.BIn`/`.BOut`
+  entries, the canonical reference map, and all host-channel state through one
+  shared `SerialDriverState`, including when a runner configures serial paths
+  before installing a native PPC application.
+- **Detached snapshots and app-switch boundary.** A detached VFS/process
+  snapshot retains configured serial driver entries, device paths, config
+  word, and baud rate, but clears host `File`/open flags, buffered input and
+  output, pending read/write queues, pending control completions, synchronous
+  resume entries, injected test errors, cumulative errors, and the read-error
+  latch. A snapshot therefore requires a successful reopen before host I/O;
+  configured entries remain configured and cannot fall back to the unconfigured
+  synthetic driver. Runner app-switch path configuration survives through the
+  snapshot/config handoff. **Deliberately deferred:** open serial references
+  and pending serial I/O are not preserved across process switches; guest code
+  must reopen its serial driver entries after an app switch. This is an HLE
+  lifecycle simplification rather than a claim of full Device Manager
+  wait-for-inactive preservation across process switches.
+- **Verification.** Focused regression coverage now includes repeated
+  open/reopen identity and closed-side errors on both 68K and PPC, output close
+  aborting pending read/write once with late-completion suppression, input close
+  cancelling input reads while preserving output and the host channel, PTY
+  close/reopen clean-channel behavior, configured-host non-synthetic output,
+  real `attach_file_system`/runner shared-state visibility across both CPU
+  paths, and detached snapshot reopen lifecycle.
+  `cargo test --locked --lib --features test-support,serial-unix --profile dev -- serial`
+  passed 102 tests with 0 failures (9,266 filtered out), and
+  `git diff --check 93fe79ad3..HEAD` reported no whitespace errors.
+
 ## Comparative audit (2026-12-29)
 
 Scope: the implemented Device Manager serial path, compared against this document’s contract, Apple System 7.1 `Serial.h`, BasiliskII `serial.cpp` / `Unix/serial_unix.cpp`, and Snow’s SCC/bridge implementation. This is a source audit, not a claim of runtime differential parity. No implementation changes or new tests were made for the audit.

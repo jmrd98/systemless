@@ -14908,7 +14908,11 @@ fn open_serial_test_driver(
         String::from_utf8_lossy(name)
     );
     let refnum = bus.read_word(pb + 24) as i16;
-    assert!(refnum > 0, "PBOpen({}) should return a positive refnum", String::from_utf8_lossy(name));
+    assert!(
+        refnum < 0,
+        "PBOpen({}) should return a canonical negative driver refnum",
+        String::from_utf8_lossy(name)
+    );
     refnum
 }
 
@@ -14970,6 +14974,48 @@ fn serial_test_status(
     let io_result = bus.read_word(pb + 16) as i16;
     assert_eq!(d0, io_result, "PBStatus csCode {cs_code} must mirror D0 and ioResult");
     d0
+}
+
+fn serial_test_close(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    refnum: i16,
+) -> i16 {
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 16, 0x7FFF);
+    bus.write_word(pb + 24, refnum as u16);
+    call(disp, false, 0x01, cpu, bus).unwrap();
+    let d0 = cpu.read_reg(Register::D0) as i32 as i16;
+    assert_eq!(d0, bus.read_word(pb + 16) as i16);
+    d0
+}
+
+fn serial_test_sync_read(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    refnum: i16,
+    count: usize,
+) -> (i16, u32, Vec<u8>) {
+    let pb = SERIAL_TEST_PB;
+    let buffer = bus.alloc(count as u32);
+    bus.fill_bytes(buffer, count as u32, 0);
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_word(pb + 16, 0x7777);
+    bus.write_word(pb + 24, refnum as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, count as u32);
+    bus.write_long(pb + 40, 0x7777_7777);
+    disp.current_trap_word = 0xA002;
+    call(disp, false, 0x02, cpu, bus).unwrap();
+    let d0 = cpu.read_reg(Register::D0) as i32 as i16;
+    assert_eq!(d0, bus.read_word(pb + 16) as i16);
+    let actual = bus.read_long(pb + 40);
+    (d0, actual, bus.read_bytes(buffer, actual as usize))
 }
 
 #[test]
@@ -15641,6 +15687,297 @@ fn serial_close_tears_down_channel() {
 }
 
 #[test]
+fn serial_canonical_open_close_reopen_and_closed_side_errors() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let output = open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut");
+    let input = open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AIn");
+    assert_ne!(output, input);
+    assert_eq!(open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut"), output);
+    assert_eq!(open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AIn"), input);
+
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"keep"),
+        (0, 4)
+    );
+    assert_eq!(open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut"), output);
+    assert_eq!(disp.serial_driver.output_bytes(0), b"keep");
+
+    disp.serial_driver
+        .with_mut(|driver| driver.push_input(0, b"ab"));
+    assert_eq!(open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AIn"), input);
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 2, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_long(SERIAL_TEST_CS_PARAM), 2);
+
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, input), SERIAL_NO_ERR);
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, input), SERIAL_NO_ERR);
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"more"),
+        (0, 4)
+    );
+    assert_eq!(disp.serial_driver.output_bytes(0), b"keepmore");
+    let (err, actual, _) =
+        serial_test_sync_read(&mut disp, &mut cpu, &mut bus, input, 1);
+    assert_eq!((err, actual), (SERIAL_NOT_OPEN_ERR, 0));
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 2, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, input, 9, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, output), SERIAL_NO_ERR);
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, output), SERIAL_NO_ERR);
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"x"),
+        (SERIAL_NOT_OPEN_ERR, 0)
+    );
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 9, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, output, 2, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+
+    assert_eq!(open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut"), output);
+    assert_eq!(open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AIn"), input);
+    assert_eq!(disp.serial_driver.output_bytes(0), b"");
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"new"),
+        (0, 3)
+    );
+    assert_eq!(disp.serial_driver.output_bytes(0), b"new");
+    disp.serial_driver
+        .with_mut(|driver| driver.push_input(0, b"z"));
+    let (err, actual, bytes) =
+        serial_test_sync_read(&mut disp, &mut cpu, &mut bus, input, 1);
+    assert_eq!((err, actual), (SERIAL_NO_ERR, 1));
+    assert_eq!(bytes, b"z");
+}
+
+#[test]
+fn serial_output_close_aborts_pending_read_and_write_once() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let read_pb = 0x350000u32;
+    let read_buffer = bus.alloc(2);
+    let read_completion = 0x361000u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        read_pb,
+        read_buffer,
+        2,
+        read_completion,
+    );
+    let write_pb = 0x350100u32;
+    let write_completion = 0x361100u32;
+    serial_queue_async_write_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        output,
+        write_pb,
+        b"ab",
+        write_completion,
+    );
+
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, output), SERIAL_NO_ERR);
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, output), SERIAL_NO_ERR);
+    for pb in [read_pb, write_pb] {
+        assert_eq!(bus.read_word(pb + 16) as i16, -27);
+        assert_eq!(bus.read_long(pb + 40), 0);
+    }
+    let mut completions = disp
+        .pending_file_completions
+        .with_mut(|queue| queue.drain(..).collect::<Vec<_>>());
+    completions.sort_by_key(|completion| completion.parameter_block);
+    assert_eq!(
+        completions,
+        vec![
+            crate::process_context::PendingFileCompletion {
+                parameter_block: read_pb,
+                completion_addr: read_completion,
+                result: -27,
+            },
+            crate::process_context::PendingFileCompletion {
+                parameter_block: write_pb,
+                completion_addr: write_completion,
+                result: -27,
+            },
+        ]
+    );
+
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"late"), 0);
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(bus.read_word(read_pb + 16) as i16, -27);
+    assert_eq!(bus.read_word(write_pb + 16) as i16, -27);
+}
+
+#[test]
+fn serial_input_close_aborts_only_input_read_once_and_preserves_output() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let read_pb = 0x350200u32;
+    let read_buffer = bus.alloc(2);
+    let read_completion = 0x361200u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        read_pb,
+        read_buffer,
+        2,
+        read_completion,
+    );
+    let write_pb = 0x350300u32;
+    let write_completion = 0x361300u32;
+    serial_queue_async_write_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        output,
+        write_pb,
+        b"out",
+        write_completion,
+    );
+
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, input), SERIAL_NO_ERR);
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, input), SERIAL_NO_ERR);
+    assert_eq!(bus.read_word(read_pb + 16) as i16, -27);
+    assert_eq!(bus.read_long(read_pb + 40), 0);
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: read_pb,
+            completion_addr: read_completion,
+            result: -27,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 1);
+    assert_eq!(bus.read_word(write_pb + 16) as i16, SERIAL_NO_ERR);
+    assert_eq!(bus.read_long(write_pb + 40), 3);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: write_pb,
+            completion_addr: write_completion,
+            result: 0,
+        })
+    );
+    assert_eq!(disp.serial_driver.output_bytes(0), b"out");
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, output, 8, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_byte(SERIAL_TEST_CS_PARAM + 3), 0, "wrPend clears");
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"new"),
+        (0, 3)
+    );
+    assert_eq!(disp.serial_driver.output_bytes(0), b"outnew");
+
+    let (err, actual, _) =
+        serial_test_sync_read(&mut disp, &mut cpu, &mut bus, input, 1);
+    assert_eq!((err, actual), (SERIAL_NOT_OPEN_ERR, 0));
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 8, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, input, 9, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, output, 8, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+
+    assert_eq!(open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AIn"), input);
+    disp.serial_driver
+        .with_mut(|driver| driver.push_input(0, b"z"));
+    let (err, actual, bytes) =
+        serial_test_sync_read(&mut disp, &mut cpu, &mut bus, input, 1);
+    assert_eq!((err, actual), (SERIAL_NO_ERR, 1));
+    assert_eq!(bytes, b"z");
+}
+
+#[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn unix_configured_serial_host_channel_is_not_synthetic_and_survives_input_close() {
+    use std::io::Read;
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    assert!(!disp.synthetic_drivers.contains_key(&(output as u16)));
+
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"host"),
+        (0, 4)
+    );
+    let mut received = [0u8; 4];
+    master.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"host");
+    assert!(disp.serial_driver.output_bytes(0).is_empty());
+
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, input), SERIAL_NO_ERR);
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"more"),
+        (0, 4)
+    );
+    master.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"more");
+}
+
+#[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn unix_serial_pty_close_reopen_reuses_driver_ref_and_clean_channel() {
+    use std::io::{Read, Write};
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path.clone());
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+
+    master.write_all(b"stale").unwrap();
+    super::super::serial::wait_for_pty_input(&slave_path);
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert_eq!(serial_test_close(&mut disp, &mut cpu, &mut bus, output), SERIAL_NO_ERR);
+    assert_eq!(open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut"), output);
+
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"again"),
+        (0, 5)
+    );
+    let mut received = [0u8; 5];
+    master.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"again");
+
+    master.write_all(b"fresh").unwrap();
+    super::super::serial::wait_for_pty_input(&slave_path);
+    let (err, actual, bytes) =
+        serial_test_sync_read(&mut disp, &mut cpu, &mut bus, input, 5);
+    assert_eq!((err, actual), (SERIAL_NO_ERR, 5));
+    assert_eq!(bytes, b"fresh");
+}
+
+#[test]
 fn serial_input_control_and_status_require_output_open() {
     let (mut disp, mut cpu, mut bus) = setup();
     let input = open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AIn");
@@ -15672,6 +16009,7 @@ fn serial_test_write_bytes(
     bus.write_word(pb + 24, refnum as u16);
     bus.write_long(pb + 32, buffer);
     bus.write_long(pb + 36, bytes.len() as u32);
+    disp.current_trap_word = 0xA003;
     call(disp, false, 0x03, cpu, bus).unwrap();
     (cpu.read_reg(Register::D0) as i32 as i16, bus.read_long(pb + 40))
 }

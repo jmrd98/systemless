@@ -15481,6 +15481,7 @@ mod serial_sync_runner_tests {
         let (result, publications) = runner.dispatcher.serial_driver.with_mut(|driver| {
             driver.enable_for_test();
             assert_eq!(driver.open_channel(0, SerialSide::Output), 0);
+            assert_eq!(driver.open_channel(0, SerialSide::Input), 0);
             driver.submit_io(SerialIoRequestSpec {
                 reference: SerialRef {
                     port: 0,

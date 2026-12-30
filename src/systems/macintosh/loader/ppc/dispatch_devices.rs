@@ -45,7 +45,7 @@ pub(super) fn dispatch_device_import(
         toolbox_startup,
         sound,
         serial_driver,
-        next_file_ref_num,
+        next_file_ref_num: _,
         pending_file_completions,
     } = context;
 
@@ -112,16 +112,14 @@ pub(super) fn dispatch_device_import(
             if let Some((port, side)) =
                 serial_driver.with_ref(|driver| driver.configured_name(&name))
             {
-                let open_result = serial_driver.with_mut(|driver| driver.open_channel(port, side));
+                let (open_result, ref_num) = serial_driver.with_mut(|driver| {
+                    let open_result = driver.open_channel(port, side);
+                    (open_result, driver.driver_refnum(port, side))
+                });
                 if open_result == PPC_NO_ERR {
-                    let ref_num = *next_file_ref_num;
-                    if let Some(next) = ref_num.checked_add(1) {
-                        *next_file_ref_num = next;
-                        serial_driver.with_mut(|driver| {
-                            driver.open_ref(ref_num as u16, port, side);
-                        });
+                    if let Some(ref_num) = ref_num {
                         if cpu.gpr[4] != 0 && ppc_memory_can_write_bytes(memory, cpu.gpr[4], 2) {
-                            let _ = memory.write_u16_be(cpu.gpr[4], ref_num as u16);
+                            let _ = memory.write_u16_be(cpu.gpr[4], ref_num);
                         }
                         return Some(PpcImportAction::Return(ppc_i16_result(PPC_NO_ERR)));
                     }

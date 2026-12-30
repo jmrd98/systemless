@@ -103,7 +103,6 @@ pub(crate) struct SerialPublication {
 #[derive(Debug, Default)]
 pub(crate) struct SerialDriverState {
     ports: [SerialPortState; 2],
-    refs: HashMap<u16, SerialRef>,
     sync_requests: HashMap<u32, Option<i16>>,
     pending_control: VecDeque<SerialPendingControl>,
 }
@@ -138,7 +137,6 @@ impl Clone for SerialDriverState {
     fn clone(&self) -> Self {
         Self {
             ports: [self.ports[0].snapshot_clone(), self.ports[1].snapshot_clone()],
-            refs: HashMap::new(),
             sync_requests: HashMap::new(),
             pending_control: VecDeque::new(),
         }
@@ -150,6 +148,7 @@ struct SerialPortState {
     configured: bool,
     device_path: Option<PathBuf>,
     file: Option<File>,
+    input_open: bool,
     output_open: bool,
     config_word: u16,
     baud_rate: u16,
@@ -167,6 +166,7 @@ struct SerialPortState {
 
 #[derive(Debug)]
 struct SerialPendingRead {
+    reference: SerialRef,
     parameter_block: u32,
     buffer: u32,
     count: usize,
@@ -235,7 +235,7 @@ fn read_host_into_input(state: &mut SerialPortState, max: usize) -> Result<usize
 
 fn advance_read_state(state: &mut SerialPortState, allow_host: bool) -> SerialReadStep {
     if state.pending_read.is_empty() {
-        if allow_host {
+        if allow_host && state.input_open && state.output_open {
             let _ = read_host_into_input(state, 256);
         }
         return SerialReadStep::Blocked;
@@ -414,12 +414,13 @@ impl SerialPortState {
             configured: self.configured,
             device_path: self.device_path.clone(),
             file: None,
+            input_open: false,
             output_open: false,
             config_word: self.config_word,
             baud_rate: self.baud_rate,
-            input: self.input.clone(),
-            output: self.output.clone(),
-            cumulative_errors: self.cumulative_errors,
+            input: VecDeque::new(),
+            output: Vec::new(),
+            cumulative_errors: 0,
             pending_read: VecDeque::new(),
             pending_write: VecDeque::new(),
             read_error: None,
@@ -457,11 +458,96 @@ impl SerialDriverState {
         state.configured = true;
         state.device_path = Some(path);
         state.file = None;
+        state.input_open = false;
         state.output_open = false;
+        state.pending_read.clear();
+        state.pending_write.clear();
+        state.read_error = None;
+    }
+
+    /// Classic Device Manager driver reference for one configured serial
+    /// driver entry: the 16-bit complement of its assigned unit number.
+    pub(crate) fn canonical_refnum(port: usize, side: SerialSide) -> u16 {
+        !Self::driver_unit_number(port, side)
+    }
+
+    fn driver_unit_number(port: usize, side: SerialSide) -> u16 {
+        match (port, side) {
+            // Serial drivers use units 1, 2, 4, and 5 in the classic unit
+            // table; unit 3 is the Sound Driver (`-4`).
+            (0, SerialSide::Output) => 1,
+            (0, SerialSide::Input) => 2,
+            (1, SerialSide::Output) => 4,
+            (1, SerialSide::Input) => 5,
+            _ => unreachable!("serial port index is 0 or 1"),
+        }
+    }
+
+    fn decode_driver_refnum(refnum: u16) -> Option<(usize, SerialSide)> {
+        if (refnum as i16) >= 0 {
+            return None;
+        }
+        match !refnum {
+            1 => Some((0, SerialSide::Output)),
+            2 => Some((0, SerialSide::Input)),
+            4 => Some((1, SerialSide::Output)),
+            5 => Some((1, SerialSide::Input)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn driver_refnum(&self, port: usize, side: SerialSide) -> Option<u16> {
+        self.ports[port]
+            .configured
+            .then(|| Self::canonical_refnum(port, side))
+    }
+
+    fn reference_open(&self, reference: SerialRef) -> bool {
+        let port = &self.ports[reference.port];
+        match reference.side {
+            SerialSide::Input => port.input_open && port.output_open,
+            SerialSide::Output => port.output_open,
+        }
+    }
+
+    fn is_unconfigured(&self) -> bool {
+        self.ports.iter().all(|port| !port.configured)
+    }
+
+    pub(crate) fn merge_from(&mut self, source: &mut Self) {
+        if self.is_unconfigured() {
+            *self = std::mem::take(source);
+            return;
+        }
+        if source.is_unconfigured() {
+            return;
+        }
+        for port in 0..2 {
+            let source_port = &mut source.ports[port];
+            if !source_port.configured {
+                continue;
+            }
+            let target_port = &mut self.ports[port];
+            if !target_port.configured {
+                *target_port = std::mem::take(source_port);
+            } else {
+                assert_eq!(
+                    target_port.device_path, source_port.device_path,
+                    "cannot attach two different serial port configurations"
+                );
+            }
+        }
+        if self.sync_requests.is_empty() {
+            self.sync_requests = std::mem::take(&mut source.sync_requests);
+        }
+        if self.pending_control.is_empty() {
+            self.pending_control = std::mem::take(&mut source.pending_control);
+        }
     }
 
     pub(crate) fn open_channel(&mut self, port: usize, side: SerialSide) -> i16 {
-        if side != SerialSide::Output {
+        if side == SerialSide::Input {
+            self.ports[port].input_open = true;
             return NO_ERR;
         }
         if self.ports[port].output_open {
@@ -484,12 +570,11 @@ impl SerialDriverState {
         NO_ERR
     }
 
-    pub(crate) fn open_ref(&mut self, refnum: u16, port: usize, side: SerialSide) {
-        self.refs.insert(refnum, SerialRef { port, side });
-    }
-
     pub(crate) fn ref_info(&self, refnum: u16) -> Option<SerialRef> {
-        self.refs.get(&refnum).copied()
+        let (port, side) = Self::decode_driver_refnum(refnum)?;
+        self.ports[port]
+            .configured
+            .then_some(SerialRef { port, side })
     }
 
     pub(crate) fn control(
@@ -498,10 +583,10 @@ impl SerialDriverState {
         cs_code: u16,
         cs_param: &mut [u8; 12],
     ) -> i16 {
-        let port = &mut self.ports[reference.port];
-        if !port.output_open {
+        if !self.reference_open(reference) {
             return NOT_OPEN_ERR;
         }
+        let port = &mut self.ports[reference.port];
 
         match cs_code {
             1 | 27 => {
@@ -650,26 +735,58 @@ impl SerialDriverState {
     }
 
     pub(crate) fn close_ref(&mut self, refnum: u16) -> (bool, Vec<SerialPublication>) {
-        let Some(reference) = self.refs.remove(&refnum) else {
+        let Some(reference) = self.ref_info(refnum) else {
             return (false, Vec::new());
         };
         let mut publications = Vec::new();
-        if reference.side == SerialSide::Output {
-            let (reads, writes) = {
-                let port = &mut self.ports[reference.port];
-                port.output_open = false;
-                port.file = None;
-                port.input.clear();
-                port.read_error = None;
-                let reads: Vec<SerialPendingRead> = port.pending_read.drain(..).collect();
-                let writes: Vec<SerialPendingWrite> = port.pending_write.drain(..).collect();
-                (reads, writes)
-            };
-            for pending in reads {
-                publications.push(self.publish_read_completion(pending, ABORT_ERR, 0));
+        match reference.side {
+            SerialSide::Input => {
+                let canceled_reads = {
+                    let port = &mut self.ports[reference.port];
+                    if !port.input_open {
+                        return (true, Vec::new());
+                    }
+                    port.input_open = false;
+                    port.input.clear();
+                    port.read_error = None;
+                    let mut keep = VecDeque::new();
+                    let mut canceled = Vec::new();
+                    for pending in port.pending_read.drain(..) {
+                        if pending.reference.side == SerialSide::Input {
+                            canceled.push(pending);
+                        } else {
+                            keep.push_back(pending);
+                        }
+                    }
+                    port.pending_read = keep;
+                    canceled
+                };
+                for pending in canceled_reads {
+                    publications.push(self.publish_read_completion(pending, ABORT_ERR, 0));
+                }
             }
-            for pending in writes {
-                publications.push(self.publish_write_completion(pending, ABORT_ERR, 0));
+            SerialSide::Output => {
+                let (reads, writes) = {
+                    let port = &mut self.ports[reference.port];
+                    if !port.output_open {
+                        return (true, Vec::new());
+                    }
+                    port.output_open = false;
+                    port.file = None;
+                    port.input.clear();
+                    port.output.clear();
+                    port.read_error = None;
+                    port.cumulative_errors = 0;
+                    let reads: Vec<SerialPendingRead> = port.pending_read.drain(..).collect();
+                    let writes: Vec<SerialPendingWrite> = port.pending_write.drain(..).collect();
+                    (reads, writes)
+                };
+                for pending in reads {
+                    publications.push(self.publish_read_completion(pending, ABORT_ERR, 0));
+                }
+                for pending in writes {
+                    publications.push(self.publish_write_completion(pending, ABORT_ERR, 0));
+                }
             }
         }
         (true, publications)
@@ -809,15 +926,29 @@ impl SerialDriverState {
         &mut self,
         spec: SerialIoRequestSpec,
     ) -> (SerialIoSubmit, Vec<SerialPublication>) {
+        if !self.reference_open(spec.reference) {
+            let publication = if spec.mode == SerialIoMode::Synchronous {
+                Self::sync_result_publication(&spec, NOT_OPEN_ERR, 0)
+            } else {
+                SerialPublication {
+                    parameter_block: spec.parameter_block,
+                    io_result: NOT_OPEN_ERR,
+                    io_act_count: Some(0),
+                    clear_completion: false,
+                    callback_addr: 0,
+                    buffer: spec.buffer,
+                    buffer_bytes: Vec::new(),
+                    cs_param: None,
+                }
+            };
+            return (
+                SerialIoSubmit::Completed(NOT_OPEN_ERR),
+                vec![publication],
+            );
+        }
         let port = spec.reference.port;
         let parameter_block = spec.parameter_block;
         if spec.mode == SerialIoMode::Synchronous {
-            if !self.ports[port].output_open {
-                return (
-                    SerialIoSubmit::Completed(NOT_OPEN_ERR),
-                    vec![Self::sync_result_publication(&spec, NOT_OPEN_ERR, 0)],
-                );
-            }
             if spec.request_count == 0 {
                 return (
                     SerialIoSubmit::Completed(NO_ERR),
@@ -831,6 +962,7 @@ impl SerialDriverState {
             match spec.direction {
                 SerialIoDirection::Read => {
                     self.ports[port].pending_read.push_back(SerialPendingRead {
+                        reference: spec.reference,
                         parameter_block,
                         buffer: spec.buffer,
                         count: spec.request_count,
@@ -874,6 +1006,7 @@ impl SerialDriverState {
             match spec.direction {
                 SerialIoDirection::Read => {
                     self.ports[port].pending_read.push_back(SerialPendingRead {
+                        reference: spec.reference,
                         parameter_block,
                         buffer: spec.buffer,
                         count: spec.request_count,
@@ -1108,7 +1241,7 @@ impl SerialDriverState {
         cs_code: u16,
         cs_param: &mut [u8; 12],
     ) -> i16 {
-        if !self.ports[reference.port].output_open {
+        if !self.reference_open(reference) {
             return NOT_OPEN_ERR;
         }
         match cs_code {

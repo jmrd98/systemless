@@ -1598,6 +1598,11 @@ impl ProcessFileSystemState {
             self.pending_completions
                 .extend(source.pending_completions.take());
         }
+        if !Rc::ptr_eq(&self.serial_driver.0, &source.serial_driver.0) {
+            let mut source_serial = source.serial_driver.with_mut(std::mem::take);
+            self.serial_driver
+                .with_mut(|target| target.merge_from(&mut source_serial));
+        }
         if !Rc::ptr_eq(&self.working_directories.0, &source.working_directories.0) {
             assert!(
                 self.working_directories.is_empty()
@@ -1714,6 +1719,8 @@ impl ProcessFileSystemState {
         snapshot.classic_next_vfs_timestamp = self.classic_next_vfs_timestamp.clone();
         snapshot.vfs_files = self.vfs_files.clone();
         snapshot.launched_app_path = self.launched_app_path.clone();
+        snapshot.serial_driver =
+            SharedProcessValue::from_value(self.serial_driver.with_ref(Clone::clone));
         let vfs_resource_files = self.vfs_resource_files.clone();
         snapshot.resource_manager.with_mut(|resource_manager| {
             resource_manager.vfs_resource_files = vfs_resource_files;
@@ -15001,6 +15008,191 @@ mod tests {
         assert_eq!(
             detached_snapshot.launched_app_path.as_deref(),
             Some("Apps/Main App")
+        );
+    }
+
+    #[test]
+    fn attached_file_systems_share_configured_serial_driver_state() {
+        use crate::trap::serial::SerialSide;
+
+        let context = ProcessContext::default();
+        let mut classic = SharedProcessFileSystem::default();
+        classic.with_mut(|file_system| {
+            file_system.serial_driver.with_mut(|driver| {
+                driver.configure_port_path(
+                    0,
+                    std::path::PathBuf::from("/nonexistent/serial-shared"),
+                );
+                driver.enable_for_test();
+            });
+        });
+        let mut native = SharedProcessFileSystem::default();
+
+        context.attach_file_system(&mut classic);
+        context.attach_file_system(&mut native);
+        assert!(classic.ptr_eq(&native));
+
+        for adapter in [&classic, &native] {
+            assert_eq!(
+                adapter.serial_driver.configured_name(".AOut"),
+                Some((0, SerialSide::Output))
+            );
+            assert_eq!(
+                adapter.serial_driver.configured_name(".BOut"),
+                Some((1, SerialSide::Output))
+            );
+        }
+        let out_ref = classic
+            .serial_driver
+            .with_ref(|driver| driver.driver_refnum(0, SerialSide::Output))
+            .expect("configured serial output entry");
+        let in_ref = native
+            .serial_driver
+            .with_ref(|driver| driver.driver_refnum(1, SerialSide::Input))
+            .expect("configured serial input entry");
+        assert_eq!(
+            classic.serial_driver.with_mut(|driver| driver.open_channel(0, SerialSide::Output)),
+            -23,
+            "configured host path survives attachment"
+        );
+        assert_eq!(
+            native.serial_driver.with_mut(|driver| driver.open_channel(0, SerialSide::Output)),
+            -23
+        );
+        assert_eq!(
+            classic
+                .serial_driver
+                .with_ref(|driver| driver.ref_info(out_ref)),
+            Some(crate::trap::serial::SerialRef {
+                port: 0,
+                side: SerialSide::Output,
+            })
+        );
+        assert_eq!(
+            native
+                .serial_driver
+                .with_ref(|driver| driver.ref_info(in_ref)),
+            Some(crate::trap::serial::SerialRef {
+                port: 1,
+                side: SerialSide::Input,
+            })
+        );
+
+        assert_eq!(
+            classic.serial_driver.with_mut(|driver| driver.open_channel(1, SerialSide::Output)),
+            0
+        );
+        assert_eq!(
+            native.serial_driver.with_mut(|driver| driver.open_channel(1, SerialSide::Input)),
+            0
+        );
+        assert_eq!(
+            classic
+                .serial_driver
+                .with_mut(|driver| driver.write_output(1, b"shared")),
+            Ok(6)
+        );
+        assert_eq!(
+            native
+                .serial_driver
+                .with_ref(|driver| driver.output_bytes(1).to_vec()),
+            b"shared"
+        );
+    }
+
+    #[test]
+    fn detached_vfs_snapshot_preserves_serial_config_and_clears_runtime_state() {
+        use crate::trap::serial::{
+            SerialIoDirection, SerialIoMode, SerialIoRequestSpec, SerialIoSubmit, SerialRef,
+            SerialSide,
+        };
+
+        let context = ProcessContext::default();
+        let mut adapter = SharedProcessFileSystem::default();
+        adapter.with_mut(|file_system| {
+            file_system.serial_driver.with_mut(|driver| {
+                driver.configure_port_path(
+                    0,
+                    std::path::PathBuf::from("/nonexistent/serial-snapshot"),
+                );
+                driver.enable_for_test();
+                assert_eq!(driver.open_channel(1, SerialSide::Output), 0);
+                assert_eq!(driver.open_channel(1, SerialSide::Input), 0);
+                driver.push_input(1, b"stale");
+                let (submit, _) = driver.submit_io(SerialIoRequestSpec {
+                    reference: SerialRef {
+                        port: 1,
+                        side: SerialSide::Output,
+                    },
+                    direction: SerialIoDirection::Write,
+                    mode: SerialIoMode::Asynchronous,
+                    parameter_block: 0x310000,
+                    buffer: 0x310100,
+                    request_count: 1,
+                    completion_addr: 0x310200,
+                    write_bytes: vec![b'x'],
+                });
+                assert_eq!(submit, SerialIoSubmit::Queued);
+            });
+        });
+        context.attach_file_system(&mut adapter);
+
+        let mut snapshot = context.detached_vfs_snapshot();
+        assert_eq!(
+            snapshot.serial_driver.configured_name(".AOut"),
+            Some((0, SerialSide::Output))
+        );
+        assert_eq!(
+            snapshot.serial_driver.configured_name(".BOut"),
+            Some((1, SerialSide::Output))
+        );
+        assert_eq!(
+            snapshot
+                .serial_driver
+                .with_mut(|driver| driver.open_channel(0, SerialSide::Output)),
+            -23,
+            "snapshot retains the configured host path"
+        );
+        assert!(snapshot
+            .serial_driver
+            .with_mut(|driver| driver.poll_write(1))
+            .is_empty());
+        let spec = SerialIoRequestSpec {
+            reference: SerialRef {
+                port: 1,
+                side: SerialSide::Output,
+            },
+            direction: SerialIoDirection::Write,
+            mode: SerialIoMode::Synchronous,
+            parameter_block: 0x310040,
+            buffer: 0x310140,
+            request_count: 1,
+            completion_addr: 0,
+            write_bytes: vec![b'y'],
+        };
+        let (submit, publications) = snapshot
+            .serial_driver
+            .with_mut(|driver| driver.submit_io(spec));
+        assert_eq!(submit, SerialIoSubmit::Completed(-28));
+        assert_eq!(publications[0].io_result, -28);
+
+        assert_eq!(
+            snapshot
+                .serial_driver
+                .with_mut(|driver| driver.open_channel(1, SerialSide::Output)),
+            0
+        );
+        assert_eq!(
+            snapshot
+                .serial_driver
+                .with_mut(|driver| driver.open_channel(1, SerialSide::Input)),
+            0
+        );
+        assert_eq!(
+            snapshot
+                .serial_driver
+                .with_mut(|driver| driver.take_input(1, 16)),
+            Ok(Vec::new())
         );
     }
 
