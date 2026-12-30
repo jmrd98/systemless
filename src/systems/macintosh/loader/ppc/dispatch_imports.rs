@@ -1744,8 +1744,12 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::IsAutoSlpControlDisabled
         | PpcImportDispatcherTarget::OpenDriver | PpcImportDispatcherTarget::SerialCompat(_)
         | PpcImportDispatcherTarget::Status
-        | PpcImportDispatcherTarget::Control | PpcImportDispatcherTarget::PBControl
-        | PpcImportDispatcherTarget::PBStatus => {
+        | PpcImportDispatcherTarget::Control
+        | PpcImportDispatcherTarget::PBControl
+        | PpcImportDispatcherTarget::PBControlAsync
+        | PpcImportDispatcherTarget::PBStatus
+        | PpcImportDispatcherTarget::PBStatusAsync
+        | PpcImportDispatcherTarget::PBKillIO => {
             dispatch_devices::dispatch_device_import(dispatch_devices::PpcDeviceDispatchContext {
                 binding,
                 cpu,

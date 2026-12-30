@@ -36,6 +36,51 @@ Status: working design note for branch `feature/serial-driver` (fork `origin`).
   including unrelated regions; no mass-formatting was applied.
 
 
+## PPC API/ABI contract evidence (2026-12-30)
+
+- Universal Interfaces 3.6 declares `PBKillIOSync`, `PBKillIOAsync`,
+  `PBKillIOImmed`, `PBControlAsync`, and `PBStatusAsync` in
+  `Interfaces/PInterfaces/Devices.p` and `Interfaces/CIncludes/Devices.h`,
+  each annotated "Non-Carbon CFM: in InterfaceLib 7.1 and later". The 68K
+  non-CFM forms are `ONEWORDINLINE` trapcodes (`0xA006`, `0xA406`, `0xA206`,
+  `0xA404`, `0xA405`). `PBKillIO` itself is a header macro selecting the
+  sync/async symbol, not an exported InterfaceLib entry point.
+- System 7.1 `Devices.h`/`Devices.p` declare `PBKillIOSync` (`$A006`),
+  `PBKillIOAsync` (`$A406`), `PBControlAsync` (`$A404`), and
+  `PBStatusAsync` (`$A405`); they do not declare `PBKillIOImmed`. The
+  `PBKillIO*`/`PBControl*`/`PBStatus*` imports take a `ParmBlkPtr` in
+  `gpr[3]` and return an `OSErr` in `gpr[3]`.
+- Evidence level: the corpus contains the Universal Interfaces 3.6 and
+  System 7.1 header declarations above, but no independent InterfaceLib CFM
+  export table or PEF. Other corpus hits for these names are symbol/debug
+  artifacts of unrelated built libraries (for example ASLM
+  `RootSupportLibrary.xSYM.txt` and AppleSearch `ASClientLib.xcoff.txt`),
+  not an authoritative InterfaceLib export list. The PPC mappings added here
+  therefore rely on the explicit header availability declarations:
+  `PBKillIOSync`, `PBKillIOAsync`, and `PBKillIOImmed` map to the synchronous
+  serial cancellation path (`PpcImportDispatcherTarget::PBKillIO`), while
+  `PBControlAsync` and `PBStatusAsync` have distinct dispatcher targets from
+  `PBControl`/`PBControlSync` and `PBStatus`/`PBStatusSync`. Async control/
+  status completion semantics are not implemented by this checkpoint; it
+  retains synchronous control/status result publication while classifying
+  the async imports distinctly by symbol.
+- `SerGetBuf` is declared `OSErr SerGetBuf(short refNum, long *count)` in
+  Universal Interfaces 3.6 `Serial.h` and System 7.1 `Serial.h`/`Serial.p`.
+  System 7.1 `OSTraps.a` implements it as InterfaceLib glue that builds a
+  `_Status` request with `csCode` 2 and copies the big-endian `csParam` long
+  to `*count`, returning the OSErr in `D0`. The PPC import takes the refnum in
+  `gpr[3]` and the count pointer in `gpr[4]`, returns the OSErr in `gpr[3]`,
+  writes the big-endian 32-bit count through the pointer only on success, and
+  leaves the pointer unchanged on error (`notOpenErr` for an unopened driver
+  or closed refnum).
+- System 7.1 `Serial.h` convenience routines (`SerReset` through `SerStatus`,
+  including `SerGetBuf`) are `OSTraps.a`/InterfaceLib glue over `_Control`
+  and `_Status`, not separate 68K trap words; `OSTraps.a` builds a stack
+  parameter block and executes `_Control` or `_Status`.
+- PPC serial opening is through `OpenDriver(name, &refNum)`; PPC `PBOpen`
+  remains the File Manager open path and does not open serial devices.
+
+
 ## Comparative audit (2026-12-29)
 
 Scope: the implemented Device Manager serial path, compared against this document’s contract, Apple System 7.1 `Serial.h`, BasiliskII `serial.cpp` / `Unix/serial_unix.cpp`, and Snow’s SCC/bridge implementation. This is a source audit, not a claim of runtime differential parity. No implementation changes or new tests were made for the audit.
@@ -102,7 +147,8 @@ Reference source:
 In scope:
 
 - Classic Device Manager entry points, 68K and PPC:
-  - `OpenDriver` / `PBOpen`
+  - `OpenDriver` / `PBOpen` (PPC opens serial drivers through `OpenDriver`;
+    PPC `PBOpen` remains the File Manager open path)
   - `CloseDriver` / `PBClose`
   - `KillIO`
   - `PBRead` / `PBWrite` (synchronous and asynchronous)
@@ -315,12 +361,21 @@ Required tests:
     - A held write does not prevent a read completion and vice versa.
 18. `close_tears_down_channel_and_suppresses_late_completions`
     - Close input/output succeeds; stale refs fail; no late completion.
-19. `68k_convenience_traps_route_to_serial_channel`
-    - All Serial.h convenience traps return results instead of
-      `UnimplementedTrap`, matching low-level control/status behavior.
+19. `68k_convenience_routines_route_to_serial_channel`
+    - System 7.1 `Serial.h` convenience routines (`SerReset`–`SerStatus`,
+      including `SerGetBuf`) are `OSTraps.a`/InterfaceLib glue over
+      `_Control`/`_Status`, not separate 68K trap words; tests exercise the
+      guest convenience routines through the shared control/status path and
+      verify results matching low-level control/status behavior rather than
+      expecting dedicated trap-table entries.
 20. `ppc_serial_imports_use_serial_channel`
-    - `OpenDriver`, `Ser*`, `PBControl`, and `PBStatus` reach the channel;
-      no-backend `OpenDriver` `openErr` stays a separate compatibility guard.
+    - PPC opens serial drivers through `OpenDriver` (`PBOpen` remains the
+      File Manager path); `Ser*`, `PBControl`/`PBControlSync`/
+      `PBControlAsync`, `PBStatus`/`PBStatusSync`/`PBStatusAsync`, `KillIO`,
+      and `PBKillIOSync`/`PBKillIOAsync`/`PBKillIOImmed` reach the channel
+      with their declared ABIs (including `SerGetBuf`'s `gpr[4]` count
+      pointer); no-backend `OpenDriver` `openErr` stays a separate
+      compatibility guard.
 21. `pipe_command_syntax_is_rejected`
     - A configured path beginning with `|` returns `openErr` and does not spawn
       a shell/child process.
@@ -341,6 +396,12 @@ Required tests:
   bytes, accepts output, and reports errors/readiness.
 - Both 68K and PPC dispatch must share the same channel/state. Isolate serial
   refnums from display/File Manager control handling.
+- PPC `SerGetBuf` takes its refnum in `gpr[3]` and count pointer in `gpr[4]`,
+  returning the OSErr in `gpr[3]`. PPC `PBKillIOSync`/`PBKillIOAsync`/
+  `PBKillIOImmed` use the parameter-block ABI on the serial cancellation
+  path; `KillIO` keeps its short-refnum ABI. PPC `PBControlAsync`/
+  `PBStatusAsync` are classified distinctly from synchronous control/status
+  dispatch.
 - Do not assert internal baud/termios settings or DTR/RTS line state in guest
   API tests; only assert guest-visible return codes, counts, bytes, and status
   fields.

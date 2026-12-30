@@ -587,7 +587,10 @@ pub enum PpcImportDispatcherTarget {
     Status,
     Control,
     PBControl,
+    PBControlAsync,
     PBStatus,
+    PBStatusAsync,
+    PBKillIO,
     FindFolder,
     NewAlias,
     NewAliasMinimal,
@@ -4186,6 +4189,12 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "KillIO") => {
             PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::KillIO)
         }
+        // Universal Interfaces 3.6 Devices.h/.p declare PBKillIOSync,
+        // PBKillIOAsync, and PBKillIOImmed as InterfaceLib 7.1+ CFM exports;
+        // PBKillIO itself is a header macro selecting Sync/Async.
+        ("InterfaceLib", "PBKillIOSync")
+        | ("InterfaceLib", "PBKillIOAsync")
+        | ("InterfaceLib", "PBKillIOImmed") => PpcImportDispatcherTarget::PBKillIO,
         ("InterfaceLib", "SerReset") => {
             PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerReset)
         }
@@ -4261,12 +4270,14 @@ pub(crate) fn dispatcher_target_for_import(
         }
         ("InterfaceLib", "Status") => PpcImportDispatcherTarget::Status,
         ("InterfaceLib", "Control") => PpcImportDispatcherTarget::Control,
+        // Classify async control/status imports by symbol rather than by the
+        // parameter block's ioCompletion field.
         ("InterfaceLib", "PBControl")
-        | ("InterfaceLib", "PBControlSync")
-        | ("InterfaceLib", "PBControlAsync") => PpcImportDispatcherTarget::PBControl,
+        | ("InterfaceLib", "PBControlSync") => PpcImportDispatcherTarget::PBControl,
+        ("InterfaceLib", "PBControlAsync") => PpcImportDispatcherTarget::PBControlAsync,
         ("InterfaceLib", "PBStatus")
-        | ("InterfaceLib", "PBStatusSync")
-        | ("InterfaceLib", "PBStatusAsync") => PpcImportDispatcherTarget::PBStatus,
+        | ("InterfaceLib", "PBStatusSync") => PpcImportDispatcherTarget::PBStatus,
+        ("InterfaceLib", "PBStatusAsync") => PpcImportDispatcherTarget::PBStatusAsync,
         ("InterfaceLib", "FindFolder") => PpcImportDispatcherTarget::FindFolder,
         ("InterfaceLib", "NewAlias") => PpcImportDispatcherTarget::NewAlias,
         ("InterfaceLib", "NewAliasMinimal") => PpcImportDispatcherTarget::NewAliasMinimal,

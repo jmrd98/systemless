@@ -3,6 +3,8 @@
 use super::*;
 use crate::process_context::SharedProcessValue;
 
+const NOT_OPEN_ERR: i16 = -28;
+
 pub(super) struct PpcDeviceDispatchContext<'a> {
     pub(super) binding: &'a PpcImportBinding,
     pub(super) cpu: &'a mut PpcCpu,
@@ -134,6 +136,32 @@ pub(super) fn dispatch_device_import(
                 pending_file_completions,
             ))
         }
+        PpcImportDispatcherTarget::PBKillIO => {
+            let pb = cpu.gpr[3];
+            let result = match pb
+                .checked_add(24)
+                .and_then(|address| memory.read_u16_be(address))
+            {
+                Some(refnum) => {
+                    let result = if let Some(reference) =
+                        serial_driver.with_ref(|driver| driver.ref_info(refnum))
+                    {
+                        ppc_serial_cancel(
+                            reference,
+                            serial_driver,
+                            memory,
+                            pending_file_completions,
+                        )
+                    } else {
+                        NOT_OPEN_ERR
+                    };
+                    let _ = memory.write_u16_be(pb + 16, result as u16);
+                    result
+                }
+                None => PPC_PARAM_ERR,
+            };
+            Some(PpcImportAction::Return(ppc_i16_result(result)))
+        }
         PpcImportDispatcherTarget::Status => {
             // No legacy device drivers are installed. A status request for a
             // driver that failed OpenDriver must report the absent unit.
@@ -154,7 +182,7 @@ pub(super) fn dispatch_device_import(
                 toolbox_startup,
             ))))
         }
-        PpcImportDispatcherTarget::PBControl => {
+        PpcImportDispatcherTarget::PBControl | PpcImportDispatcherTarget::PBControlAsync => {
             let pb = cpu.gpr[3];
             if pb.checked_add(24).and_then(|p| memory.read_u16_be(p)) == Some((-4i16) as u16) {
                 let result = pb
@@ -194,7 +222,7 @@ pub(super) fn dispatch_device_import(
                 toolbox_startup,
             ))))
         }
-        PpcImportDispatcherTarget::PBStatus => {
+        PpcImportDispatcherTarget::PBStatus | PpcImportDispatcherTarget::PBStatusAsync => {
             let pb = cpu.gpr[3];
             if let Some(reference) = pb
                 .checked_add(24)
@@ -227,7 +255,6 @@ fn ppc_serial_compat(
     serial_driver: &SharedProcessValue<crate::trap::serial::SerialDriverState>,
     pending_file_completions: &mut VecDeque<(u32, u32)>,
 ) -> PpcImportAction {
-    const NOT_OPEN_ERR: i16 = -28;
     let refnum = cpu.gpr[3] as u16;
     let Some(reference) = serial_driver.with_ref(|driver| driver.ref_info(refnum)) else {
         return PpcImportAction::Return(ppc_i16_result(NOT_OPEN_ERR));
@@ -243,21 +270,8 @@ fn ppc_serial_compat(
             PpcImportAction::Return(ppc_i16_result(if closed { 0 } else { NOT_OPEN_ERR }))
         }
         PpcSerialOperation::KillIO => {
-            let mut param = [0u8; 12];
-            let (result, pending_pbs) = serial_driver.with_mut(|driver| {
-                let result = driver.control(reference, 1, &mut param);
-                let pending_pbs = if result == 0 {
-                    driver.cancel_pending_io(reference.port)
-                } else {
-                    Vec::new()
-                };
-                (result, pending_pbs)
-            });
-            for (pb, completion) in pending_pbs {
-                let _ = memory.write_u16_be(pb + 16, (-27i16) as u16);
-                let _ = memory.write_u32_be(pb + 40, 0);
-                pending_file_completions.push_back((pb, completion));
-            }
+            let result =
+                ppc_serial_cancel(reference, serial_driver, memory, pending_file_completions);
             PpcImportAction::Return(ppc_i16_result(result))
         }
         PpcSerialOperation::SerReset => {
@@ -297,12 +311,10 @@ fn ppc_serial_compat(
             let mut param = [0u8; 12];
             let result = serial_driver.with_mut(|driver| driver.status(reference, 2, &mut param));
             if result == 0 {
-                PpcImportAction::Return(u32::from_be_bytes([
-                    param[0], param[1], param[2], param[3],
-                ]))
-            } else {
-                PpcImportAction::Return(ppc_i16_result(result))
+                let count = u32::from_be_bytes([param[0], param[1], param[2], param[3]]);
+                let _ = memory.write_u32_be(cpu.gpr[4], count);
             }
+            PpcImportAction::Return(ppc_i16_result(result))
         }
         PpcSerialOperation::SerStatus => {
             let pointer = cpu.gpr[4];
@@ -324,6 +336,30 @@ fn ppc_serial_compat(
             PpcImportAction::Return(ppc_i16_result(result))
         }
     }
+}
+
+fn ppc_serial_cancel(
+    reference: crate::trap::serial::SerialRef,
+    serial_driver: &SharedProcessValue<crate::trap::serial::SerialDriverState>,
+    memory: &mut PpcSectionMem,
+    pending_file_completions: &mut VecDeque<(u32, u32)>,
+) -> i16 {
+    let mut param = [0u8; 12];
+    let (result, pending_pbs) = serial_driver.with_mut(|driver| {
+        let result = driver.control(reference, 1, &mut param);
+        let pending_pbs = if result == 0 {
+            driver.cancel_pending_io(reference.port)
+        } else {
+            Vec::new()
+        };
+        (result, pending_pbs)
+    });
+    for (pb, completion) in pending_pbs {
+        let _ = memory.write_u16_be(pb + 16, (-27i16) as u16);
+        let _ = memory.write_u32_be(pb + 40, 0);
+        pending_file_completions.push_back((pb, completion));
+    }
+    result
 }
 
 fn legacy_sound_control(

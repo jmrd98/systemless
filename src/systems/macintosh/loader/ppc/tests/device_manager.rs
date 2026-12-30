@@ -924,12 +924,50 @@ fn serial_convenience_imports_use_configured_channel() {
         .process_file_system
         .serial_driver
         .with_mut(|driver| driver.push_input(0, b"abc"));
+    let count_pointer = region + 0x360;
+    for offset in 0..12 {
+        loaded
+            .memory
+            .write_u8(count_pointer - 4 + offset, 0xAA)
+            .unwrap();
+    }
     loaded.cpu.gpr[3] = in_refnum as u32;
+    loaded.cpu.gpr[4] = count_pointer;
     run_test_import(
         &mut loaded,
         PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerGetBuf),
     );
-    assert_eq!(loaded.cpu.gpr[3], 3);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u32_be(count_pointer), Some(3));
+    for offset in 0..4 {
+        assert_eq!(
+            loaded.memory.read_u8(count_pointer - 4 + offset),
+            Some(0xAA)
+        );
+        assert_eq!(
+            loaded.memory.read_u8(count_pointer + 4 + offset),
+            Some(0xAA)
+        );
+    }
+
+    loaded.cpu.gpr[3] = 0x7ffe;
+    loaded.cpu.gpr[4] = count_pointer;
+    run_test_import(
+        &mut loaded,
+        PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerGetBuf),
+    );
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(-28));
+    assert_eq!(loaded.memory.read_u32_be(count_pointer), Some(3));
+    for offset in 0..4 {
+        assert_eq!(
+            loaded.memory.read_u8(count_pointer - 4 + offset),
+            Some(0xAA)
+        );
+        assert_eq!(
+            loaded.memory.read_u8(count_pointer + 4 + offset),
+            Some(0xAA)
+        );
+    }
 
     let status = region + 0x340;
     loaded.cpu.gpr[3] = in_refnum as u32;
@@ -947,6 +985,140 @@ fn serial_convenience_imports_use_configured_channel() {
         PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::CloseDriver),
     );
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+}
+
+#[test]
+fn serial_ppc_import_variants_map_to_expected_targets() {
+    for (symbol, target) in [
+        ("PBControl", PpcImportDispatcherTarget::PBControl),
+        ("PBControlSync", PpcImportDispatcherTarget::PBControl),
+        ("PBControlAsync", PpcImportDispatcherTarget::PBControlAsync),
+        ("PBStatus", PpcImportDispatcherTarget::PBStatus),
+        ("PBStatusSync", PpcImportDispatcherTarget::PBStatus),
+        ("PBStatusAsync", PpcImportDispatcherTarget::PBStatusAsync),
+        (
+            "KillIO",
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::KillIO),
+        ),
+        ("PBKillIOSync", PpcImportDispatcherTarget::PBKillIO),
+        ("PBKillIOAsync", PpcImportDispatcherTarget::PBKillIO),
+        ("PBKillIOImmed", PpcImportDispatcherTarget::PBKillIO),
+        (
+            "SerGetBuf",
+            PpcImportDispatcherTarget::SerialCompat(PpcSerialOperation::SerGetBuf),
+        ),
+    ] {
+        assert_eq!(
+            dispatcher_target_for_import("InterfaceLib", symbol),
+            target,
+            "{symbol}"
+        );
+    }
+}
+
+#[test]
+fn serial_pbkillo_import_cancels_pending_ppc_io() {
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PBWriteAsync")).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.enable_for_test());
+    let region = PPC_DATA_BASE + 0x6c00;
+    loaded.memory.add_region(region, vec![0; 0x400]);
+
+    let out_name = region;
+    let out_ref = region + 0x40;
+    write_ppc_pstring(&mut loaded.memory, out_name, b".AOut");
+    loaded.cpu.gpr[3] = out_name;
+    loaded.cpu.gpr[4] = out_ref;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    let out_refnum = loaded.memory.read_u16_be(out_ref).unwrap();
+
+    let in_name = region + 0x80;
+    let in_ref = region + 0xc0;
+    write_ppc_pstring(&mut loaded.memory, in_name, b".AIn");
+    loaded.cpu.gpr[3] = in_name;
+    loaded.cpu.gpr[4] = in_ref;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::OpenDriver);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    let in_refnum = loaded.memory.read_u16_be(in_ref).unwrap();
+
+    let read_pb = region + 0x100;
+    let read_buffer = region + 0x200;
+    let read_completion = region + 0x300;
+    loaded
+        .memory
+        .write_u32_be(read_pb + 12, read_completion)
+        .unwrap();
+    loaded.memory.write_u16_be(read_pb + 16, 0x7fff).unwrap();
+    loaded.memory.write_u16_be(read_pb + 24, in_refnum).unwrap();
+    loaded
+        .memory
+        .write_u32_be(read_pb + 32, read_buffer)
+        .unwrap();
+    loaded.memory.write_u32_be(read_pb + 36, 2).unwrap();
+    loaded.memory.write_u32_be(read_pb + 40, 0xffff).unwrap();
+    loaded.cpu.gpr[3] = read_pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBRead);
+    assert_eq!(loaded.memory.read_u16_be(read_pb + 16), Some(1));
+
+    let write_pb = region + 0x140;
+    let write_buffer = region + 0x240;
+    let write_completion = region + 0x340;
+    loaded.memory.write_u8(write_buffer, b'x').unwrap();
+    loaded.memory.write_u8(write_buffer + 1, b'y').unwrap();
+    loaded
+        .memory
+        .write_u32_be(write_pb + 12, write_completion)
+        .unwrap();
+    loaded.memory.write_u16_be(write_pb + 16, 0x7fff).unwrap();
+    loaded
+        .memory
+        .write_u16_be(write_pb + 24, out_refnum)
+        .unwrap();
+    loaded
+        .memory
+        .write_u32_be(write_pb + 32, write_buffer)
+        .unwrap();
+    loaded.memory.write_u32_be(write_pb + 36, 2).unwrap();
+    loaded.memory.write_u32_be(write_pb + 40, 0xffff).unwrap();
+    loaded.cpu.gpr[3] = write_pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBWrite);
+    assert_eq!(loaded.memory.read_u16_be(write_pb + 16), Some(1));
+
+    let kill_pb = region + 0x180;
+    loaded.memory.write_u16_be(kill_pb + 16, 0x7fff).unwrap();
+    loaded
+        .memory
+        .write_u16_be(kill_pb + 24, out_refnum)
+        .unwrap();
+    loaded.cpu.gpr[3] = kill_pb;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PBKillIO);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(
+        loaded.memory.read_u16_be(kill_pb + 16),
+        Some(PPC_NO_ERR as u16)
+    );
+    assert_eq!(
+        loaded.memory.read_u16_be(read_pb + 16),
+        Some((-27i16) as u16)
+    );
+    assert_eq!(loaded.memory.read_u32_be(read_pb + 40), Some(0));
+    assert_eq!(
+        loaded.memory.read_u16_be(write_pb + 16),
+        Some((-27i16) as u16)
+    );
+    assert_eq!(loaded.memory.read_u32_be(write_pb + 40), Some(0));
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((read_pb, read_completion))
+    );
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((write_pb, write_completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
 }
 
 #[test]
