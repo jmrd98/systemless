@@ -318,16 +318,29 @@ Manager path.
 
 ### Verification
 
-Observed in this checkpoint:
+Observed at the Task-006 checkpoint:
 
 - `PKG_CONFIG_PATH=/home/jmr/devel/scratch/alsa-dev/pkgconfig cargo test --locked --lib --features test-support,serial-unix --profile dev -- serial`
   — PASS: 119 passed, 0 failed, 0 ignored (9,265 filtered out).
+- `cargo test --locked --lib --features test-support --profile dev -- serial_configured_path_open_fails_without_unix_feature`
+  — PASS: 1 passed, 0 failed (the no-feature gated test was compiled and run).
+- `PKG_CONFIG_PATH=/home/jmr/devel/scratch/alsa-dev/pkgconfig cargo test --locked --lib --features test-support,serial-unix`
+  — PASS: 9,374 passed, 0 failed, 10 ignored (349.53s).
+- `PKG_CONFIG_PATH=/home/jmr/devel/scratch/alsa-dev/pkgconfig cargo test --locked --lib --features test-support,debug,serial-unix`
+  — PASS: 9,455 passed, 0 failed, 10 ignored (547.47s).
+- `PKG_CONFIG_PATH=/home/jmr/devel/scratch/alsa-dev/pkgconfig cargo test --locked --bin systemless --features test-support,serial-unix -- --test-threads=1`
+  — PASS: 206 passed, 0 failed, 5 ignored (260.27s).
+- `PKG_CONFIG_PATH=/home/jmr/devel/scratch/alsa-dev/pkgconfig cargo check --locked --no-default-features`
+  — PASS: 0 errors, 25 warnings (97.61s).
+- `PKG_CONFIG_PATH=/home/jmr/devel/scratch/alsa-dev/pkgconfig cargo build --locked --release --features serial-unix`
+  — PASS: 0 errors, 42 warnings (533.51s).
+- `PKG_CONFIG_PATH=/home/jmr/devel/scratch/alsa-dev/pkgconfig cargo build --locked --release`
+  — PASS: 0 errors, 42 warnings (525.18s).
 - `git diff --check 93fe79ad3..HEAD` — PASS (no whitespace errors).
 
-The broader Task-006 gate listed in the PRD (`test-support,serial-unix`,
-`test-support,debug,serial-unix`, binary tests, `--no-default-features` check,
-and release builds with/without `serial-unix`) is reserved for the coordinator
-checkpoint after review and is not claimed as run here.
+The broader verification gate therefore passed in full at this checkpoint, in
+addition to independent reviewer verification of the focused suite and the
+no-feature isolation test.
 
 ### Explicit remaining limitations
 
