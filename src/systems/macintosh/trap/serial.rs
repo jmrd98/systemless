@@ -159,6 +159,10 @@ struct SerialPortState {
     pending_read: VecDeque<SerialPendingRead>,
     pending_write: VecDeque<SerialPendingWrite>,
     read_error: Option<i16>,
+    #[cfg(test)]
+    injected_read_errors: VecDeque<std::io::ErrorKind>,
+    #[cfg(test)]
+    injected_write_errors: VecDeque<std::io::ErrorKind>,
 }
 
 #[derive(Debug)]
@@ -192,12 +196,19 @@ enum SerialReadStep {
     Continue,
     Blocked,
     Complete(SerialPendingRead, i16, usize),
-    ErrorAll(Vec<(SerialPendingRead, i16, usize)>),
+    Error(SerialPendingRead, i16, usize),
 }
 
 enum SerialWriteStep {
     Blocked,
     Complete(SerialPendingWrite, i16, usize),
+}
+
+fn host_io_is_backpressure(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
 }
 
 fn read_host_into_input(state: &mut SerialPortState, max: usize) -> Result<usize, i16> {
@@ -221,18 +232,6 @@ fn read_host_into_input(state: &mut SerialPortState, max: usize) -> Result<usize
     }
 }
 
-fn drain_pending_read_errors(
-    pending_read: &mut VecDeque<SerialPendingRead>,
-    error: i16,
-) -> Vec<(SerialPendingRead, i16, usize)> {
-    pending_read
-        .drain(..)
-        .map(|pending| {
-            let actual = pending.data.len();
-            (pending, error, actual)
-        })
-        .collect()
-}
 
 fn advance_read_state(state: &mut SerialPortState, allow_host: bool) -> SerialReadStep {
     if state.pending_read.is_empty() {
@@ -285,6 +284,20 @@ fn advance_read_state(state: &mut SerialPortState, allow_host: bool) -> SerialRe
         return SerialReadStep::Blocked;
     }
 
+    #[cfg(test)]
+    if let Some(kind) = state.injected_read_errors.pop_front() {
+        if host_io_is_backpressure(kind) {
+            return SerialReadStep::Blocked;
+        }
+        state.read_error = Some(READ_ERR);
+        let pending = state
+            .pending_read
+            .pop_front()
+            .expect("pending read exists");
+        let actual = pending.data.len();
+        return SerialReadStep::Error(pending, READ_ERR, actual);
+    }
+
     let SerialPortState {
         pending_read,
         file,
@@ -295,7 +308,9 @@ fn advance_read_state(state: &mut SerialPortState, allow_host: bool) -> SerialRe
     let Some(file) = file.as_mut() else {
         if device_path.is_some() {
             *read_error = Some(READ_ERR);
-            return SerialReadStep::ErrorAll(drain_pending_read_errors(pending_read, READ_ERR));
+            let pending = pending_read.pop_front().expect("pending read exists");
+            let actual = pending.data.len();
+            return SerialReadStep::Error(pending, READ_ERR, actual);
         }
         return SerialReadStep::Blocked;
     };
@@ -309,7 +324,9 @@ fn advance_read_state(state: &mut SerialPortState, allow_host: bool) -> SerialRe
         Ok(_) => SerialReadStep::Blocked,
         Err(_) => {
             *read_error = Some(READ_ERR);
-            SerialReadStep::ErrorAll(drain_pending_read_errors(pending_read, READ_ERR))
+            let pending = pending_read.pop_front().expect("pending read exists");
+            let actual = pending.data.len();
+            SerialReadStep::Error(pending, READ_ERR, actual)
         }
     }
 }
@@ -338,6 +355,19 @@ fn advance_write_state(state: &mut SerialPortState) -> SerialWriteStep {
         return SerialWriteStep::Complete(pending, NO_ERR, actual);
     }
 
+    #[cfg(test)]
+    if let Some(kind) = state.injected_write_errors.pop_front() {
+        if host_io_is_backpressure(kind) {
+            return SerialWriteStep::Blocked;
+        }
+        let pending = state
+            .pending_write
+            .pop_front()
+            .expect("pending write exists");
+        let actual = pending.written;
+        return SerialWriteStep::Complete(pending, WRITE_ERR, actual);
+    }
+
     let SerialPortState {
         pending_write,
         file,
@@ -356,10 +386,7 @@ fn advance_write_state(state: &mut SerialPortState) -> SerialWriteStep {
             match file.write(&head.bytes[head.written..]) {
                 Ok(0) => return SerialWriteStep::Blocked,
                 Ok(written) => head.written += written,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::Interrupted =>
-                {
+                Err(error) if host_io_is_backpressure(error.kind()) => {
                     return SerialWriteStep::Blocked;
                 }
                 Err(_) => {
@@ -396,6 +423,10 @@ impl SerialPortState {
             pending_read: VecDeque::new(),
             pending_write: VecDeque::new(),
             read_error: None,
+            #[cfg(test)]
+            injected_read_errors: VecDeque::new(),
+            #[cfg(test)]
+            injected_write_errors: VecDeque::new(),
         }
     }
 }
@@ -572,6 +603,16 @@ impl SerialDriverState {
         self.ports[port].input.extend(bytes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_host_read_error(&mut self, port: usize, kind: std::io::ErrorKind) {
+        self.ports[port].injected_read_errors.push_back(kind);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_host_write_error(&mut self, port: usize, kind: std::io::ErrorKind) {
+        self.ports[port].injected_write_errors.push_back(kind);
+    }
+
     pub(crate) fn read_host_input(&mut self, port: usize, max: usize) -> Result<Vec<u8>, i16> {
         let state = &mut self.ports[port];
         let Some(file) = state.file.as_mut() else {
@@ -736,13 +777,11 @@ impl SerialDriverState {
                     }
                     publications.push(self.publish_read_completion(pending, result, actual));
                 }
-                SerialReadStep::ErrorAll(list) => {
-                    for (pending, result, actual) in list {
-                        if actual > 0 {
-                            delivered += actual;
-                        }
-                        publications.push(self.publish_read_completion(pending, result, actual));
+                SerialReadStep::Error(pending, result, actual) => {
+                    if actual > 0 {
+                        delivered += actual;
                     }
+                    publications.push(self.publish_read_completion(pending, result, actual));
                     break;
                 }
             }
@@ -1439,12 +1478,7 @@ fn read_host_device(file: &mut File, max: usize) -> std::io::Result<Vec<u8>> {
             buffer.truncate(read);
             Ok(buffer)
         }
-        Err(error)
-            if error.kind() == std::io::ErrorKind::WouldBlock
-                || error.kind() == std::io::ErrorKind::Interrupted =>
-        {
-            Ok(Vec::new())
-        }
+        Err(error) if host_io_is_backpressure(error.kind()) => Ok(Vec::new()),
         Err(error) => Err(error),
     }
 }

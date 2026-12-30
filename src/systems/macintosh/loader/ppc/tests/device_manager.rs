@@ -1832,3 +1832,472 @@ fn hle_import_runner_get_adb_info_exposes_standard_devices() {
     assert_eq!(probe.handled_import_count, 1);
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(-1));
 }
+
+fn queue_ppc_async_read(
+    loaded: &mut PpcLoadedApp,
+    refnum: u16,
+    pb: u32,
+    buffer: u32,
+    count: u32,
+    completion: u32,
+) {
+    set_ppc_import_symbol(loaded, "PBReadAsync");
+    loaded.memory.write_u32_be(pb + 12, completion).unwrap();
+    loaded.memory.write_u16_be(pb + 16, 0x7fff).unwrap();
+    loaded.memory.write_u16_be(pb + 24, refnum).unwrap();
+    loaded.memory.write_u32_be(pb + 32, buffer).unwrap();
+    loaded.memory.write_u32_be(pb + 36, count).unwrap();
+    loaded.memory.write_u32_be(pb + 40, 0x7777_7777).unwrap();
+    loaded.cpu.gpr[3] = pb;
+    run_test_import(loaded, PpcImportDispatcherTarget::PBRead);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(0));
+    assert_eq!(loaded.memory.read_u32_be(pb + 12), Some(completion));
+    assert!(loaded.pending_file_completions.is_empty());
+}
+
+fn queue_ppc_async_write(
+    loaded: &mut PpcLoadedApp,
+    refnum: u16,
+    pb: u32,
+    buffer: u32,
+    bytes: &[u8],
+    completion: u32,
+) {
+    for (index, byte) in bytes.iter().enumerate() {
+        loaded
+            .memory
+            .write_u8(buffer + index as u32, *byte)
+            .unwrap();
+    }
+    set_ppc_import_symbol(loaded, "PBWriteAsync");
+    loaded.memory.write_u32_be(pb + 12, completion).unwrap();
+    loaded.memory.write_u16_be(pb + 16, 0x7fff).unwrap();
+    loaded.memory.write_u16_be(pb + 24, refnum).unwrap();
+    loaded.memory.write_u32_be(pb + 32, buffer).unwrap();
+    loaded.memory.write_u32_be(pb + 36, bytes.len() as u32).unwrap();
+    loaded.memory.write_u32_be(pb + 40, 0x7777_7777).unwrap();
+    loaded.cpu.gpr[3] = pb;
+    run_test_import(loaded, PpcImportDispatcherTarget::PBWrite);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(0));
+    assert_eq!(loaded.memory.read_u32_be(pb + 12), Some(completion));
+    assert!(loaded.pending_file_completions.is_empty());
+}
+
+#[test]
+fn serial_ppc_multiple_queued_async_writes_complete_fifo_with_exact_bytes() {
+    let region = PPC_DATA_BASE + 0xd000;
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PBWriteAsync")).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.enable_for_test());
+    loaded.memory.add_region(region, vec![0; 0x1200]);
+    let (out_ref, _in_ref) = open_ppc_serial_pair(&mut loaded, region);
+    let payloads = [b"first".as_slice(), b"second".as_slice(), b"third".as_slice()];
+    let pbs = [region + 0x100, region + 0x140, region + 0x180];
+    let completions = [region + 0x800, region + 0x820, region + 0x840];
+
+    for (index, payload) in payloads.iter().enumerate() {
+        queue_ppc_async_write(
+            &mut loaded,
+            out_ref,
+            pbs[index],
+            region + 0x400 + index as u32 * 0x40,
+            payload,
+            completions[index],
+        );
+    }
+    assert!(loaded.pending_file_completions.is_empty());
+
+    assert_eq!(loaded.serial_poll_host_output(), 3);
+    assert_eq!(
+        loaded
+            .process_file_system
+            .serial_driver
+            .with_ref(|driver| driver.output_bytes(0).to_vec()),
+        b"firstsecondthird"
+    );
+    for (index, payload) in payloads.iter().enumerate() {
+        assert_eq!(
+            loaded.memory.read_u16_be(pbs[index] + 16),
+            Some(PPC_NO_ERR as u16)
+        );
+        assert_eq!(
+            loaded.memory.read_u32_be(pbs[index] + 40),
+            Some(payload.len() as u32)
+        );
+        assert_eq!(
+            loaded.pending_file_completions.pop_front(),
+            Some((pbs[index], completions[index]))
+        );
+    }
+    assert!(loaded.pending_file_completions.is_empty());
+    assert_eq!(loaded.serial_poll_host_output(), 0);
+    assert!(loaded.pending_file_completions.is_empty());
+}
+
+#[test]
+fn serial_ppc_full_duplex_pending_read_and_write_progress_independently() {
+    let region = PPC_DATA_BASE + 0xe000;
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PBReadAsync")).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.enable_for_test());
+    loaded.memory.add_region(region, vec![0; 0x1000]);
+    let (out_ref, in_ref) = open_ppc_serial_pair(&mut loaded, region);
+
+    let pb = region + 0x100;
+    let read_buf = region + 0x400;
+    let read_completion = region + 0x800;
+    queue_ppc_async_read(&mut loaded, in_ref, pb, read_buf, 2, read_completion);
+    let write_pb = region + 0x140;
+    let write_buf = region + 0x440;
+    let write_completion = region + 0x820;
+    queue_ppc_async_write(
+        &mut loaded,
+        out_ref,
+        write_pb,
+        write_buf,
+        b"abc",
+        write_completion,
+    );
+
+    assert_eq!(loaded.serial_receive_input(0, b"hi"), 2);
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(PPC_NO_ERR as u16));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(2));
+    assert_eq!(
+        ppc_memory_read_bytes(&mut loaded.memory, read_buf, 2),
+        Some(b"hi".to_vec())
+    );
+    assert_eq!(loaded.memory.read_u16_be(write_pb + 16), Some(1));
+    assert_eq!(loaded.memory.read_u32_be(write_pb + 40), Some(0));
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((pb, read_completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+
+    assert_eq!(loaded.serial_poll_host_output(), 1);
+    assert_eq!(
+        loaded
+            .process_file_system
+            .serial_driver
+            .with_ref(|driver| driver.output_bytes(0).to_vec()),
+        b"abc"
+    );
+    assert_eq!(
+        loaded.memory.read_u16_be(write_pb + 16),
+        Some(PPC_NO_ERR as u16)
+    );
+    assert_eq!(loaded.memory.read_u32_be(write_pb + 40), Some(3));
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((write_pb, write_completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+
+    let second_read_pb = region + 0x180;
+    let second_read_buf = region + 0x480;
+    let second_read_completion = region + 0x840;
+    queue_ppc_async_read(
+        &mut loaded,
+        in_ref,
+        second_read_pb,
+        second_read_buf,
+        2,
+        second_read_completion,
+    );
+    let second_write_pb = region + 0x1c0;
+    let second_write_buf = region + 0x4c0;
+    let second_write_completion = region + 0x860;
+    queue_ppc_async_write(
+        &mut loaded,
+        out_ref,
+        second_write_pb,
+        second_write_buf,
+        b"zz",
+        second_write_completion,
+    );
+
+    assert_eq!(loaded.serial_poll_host_output(), 1);
+    assert_eq!(
+        loaded.memory.read_u16_be(second_write_pb + 16),
+        Some(PPC_NO_ERR as u16)
+    );
+    assert_eq!(
+        loaded.memory.read_u16_be(second_read_pb + 16),
+        Some(1),
+        "pending read does not block write completion"
+    );
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((second_write_pb, second_write_completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+
+    assert_eq!(loaded.serial_receive_input(0, b"ok"), 2);
+    assert_eq!(
+        loaded.memory.read_u16_be(second_read_pb + 16),
+        Some(PPC_NO_ERR as u16)
+    );
+    assert_eq!(
+        ppc_memory_read_bytes(&mut loaded.memory, second_read_buf, 2),
+        Some(b"ok".to_vec())
+    );
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((second_read_pb, second_read_completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+}
+
+#[test]
+fn serial_ppc_partial_read_accumulates_across_deliveries() {
+    let region = PPC_DATA_BASE + 0xf000;
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PBReadAsync")).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.enable_for_test());
+    loaded.memory.add_region(region, vec![0; 0x800]);
+    let (_out_ref, in_ref) = open_ppc_serial_pair(&mut loaded, region);
+    let pb = region + 0x100;
+    let read_buf = region + 0x400;
+    let completion = region + 0x600;
+    for index in 0..4u32 {
+        loaded.memory.write_u8(read_buf + index, 0xEE).unwrap();
+    }
+    queue_ppc_async_read(&mut loaded, in_ref, pb, read_buf, 4, completion);
+
+    assert_eq!(loaded.serial_receive_input(0, b"ab"), 0);
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(0));
+    assert_eq!(
+        ppc_memory_read_bytes(&mut loaded.memory, read_buf, 4),
+        Some(vec![0xEE; 4])
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+
+    assert_eq!(loaded.serial_receive_input(0, b"cd"), 4);
+    assert_eq!(
+        loaded.memory.read_u16_be(pb + 16),
+        Some(PPC_NO_ERR as u16)
+    );
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(4));
+    assert_eq!(
+        ppc_memory_read_bytes(&mut loaded.memory, read_buf, 4),
+        Some(b"abcd".to_vec())
+    );
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((pb, completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+    assert_eq!(loaded.serial_receive_input(0, b"extra"), 0);
+    assert!(loaded.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn serial_ppc_async_read_error_reports_actual_partial_count() {
+    use std::io::Write;
+    use std::os::unix::io::FromRawFd;
+
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(master_fd >= 0, "posix_openpt failed");
+    assert_eq!(unsafe { libc::grantpt(master_fd) }, 0, "grantpt failed");
+    assert_eq!(unsafe { libc::unlockpt(master_fd) }, 0, "unlockpt failed");
+    let slave_name = unsafe { libc::ptsname(master_fd) };
+    assert!(!slave_name.is_null(), "ptsname failed");
+    let slave_path = std::path::PathBuf::from(
+        unsafe { std::ffi::CStr::from_ptr(slave_name) }
+            .to_str()
+            .unwrap(),
+    );
+    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+
+    let region = PPC_DATA_BASE + 0x10000;
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PBReadAsync")).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.configure_port_path(0, slave_path.clone()));
+    loaded.memory.add_region(region, vec![0; 0x800]);
+    let (_out_ref, in_ref) = open_ppc_serial_pair(&mut loaded, region);
+    let pb = region + 0x180;
+    let read_buf = region + 0x280;
+    let completion = region + 0x380;
+    queue_ppc_async_read(&mut loaded, in_ref, pb, read_buf, 4, completion);
+    let second_pb = region + 0x1c0;
+    let second_read_buf = region + 0x2c0;
+    let second_completion = region + 0x3c0;
+    loaded.memory.write_u8(second_read_buf, 0xEE).unwrap();
+    queue_ppc_async_read(
+        &mut loaded,
+        in_ref,
+        second_pb,
+        second_read_buf,
+        1,
+        second_completion,
+    );
+
+    master.write_all(b"ab").unwrap();
+    crate::systems::macintosh::trap::serial::wait_for_pty_input(&slave_path);
+    assert_eq!(loaded.serial_poll_host_input(), 0);
+    assert_eq!(loaded.memory.read_u16_be(pb + 16), Some(1));
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(0));
+    assert!(loaded.pending_file_completions.is_empty());
+
+    drop(master);
+    assert_eq!(loaded.serial_poll_host_input(), 2);
+    assert_eq!(
+        loaded.memory.read_u16_be(pb + 16),
+        Some((-19i16) as u16)
+    );
+    assert_eq!(loaded.memory.read_u32_be(pb + 40), Some(2));
+    assert_eq!(
+        ppc_memory_read_bytes(&mut loaded.memory, read_buf, 2),
+        Some(b"ab".to_vec())
+    );
+    assert_eq!(
+        loaded.memory.read_u16_be(second_pb + 16),
+        Some(1)
+    );
+    assert_eq!(loaded.memory.read_u32_be(second_pb + 40), Some(0));
+    assert_eq!(loaded.memory.read_u8(second_read_buf), Some(0xEE));
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((pb, completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+    assert_eq!(loaded.serial_poll_host_input(), 0);
+    assert_eq!(
+        loaded.memory.read_u16_be(second_pb + 16),
+        Some((-19i16) as u16)
+    );
+    assert_eq!(loaded.memory.read_u32_be(second_pb + 40), Some(0));
+    assert_eq!(
+        loaded.pending_file_completions.pop_front(),
+        Some((second_pb, second_completion))
+    );
+    assert!(loaded.pending_file_completions.is_empty());
+    assert_eq!(loaded.serial_poll_host_input(), 0);
+    assert!(loaded.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn serial_ppc_pty_multiple_queued_writes_complete_fifo_with_exact_bytes() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::io::FromRawFd;
+
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(master_fd >= 0, "posix_openpt failed");
+    assert_eq!(unsafe { libc::grantpt(master_fd) }, 0, "grantpt failed");
+    assert_eq!(unsafe { libc::unlockpt(master_fd) }, 0, "unlockpt failed");
+    let slave_name = unsafe { libc::ptsname(master_fd) };
+    assert!(!slave_name.is_null(), "ptsname failed");
+    let slave_path = std::path::PathBuf::from(
+        unsafe { std::ffi::CStr::from_ptr(slave_name) }
+            .to_str()
+            .unwrap(),
+    );
+    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+
+    let chunk = 32 * 1024usize;
+    let region = PPC_DATA_BASE + 0x10000;
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PBWriteAsync")).unwrap();
+    loaded
+        .process_file_system
+        .serial_driver
+        .with_mut(|driver| driver.configure_port_path(0, slave_path));
+    loaded
+        .memory
+        .add_region(region, vec![0; 0x400 + chunk * 2]);
+    let (out_ref, _in_ref) = open_ppc_serial_pair(&mut loaded, region);
+    let first_pb = region + 0x100;
+    let second_pb = region + 0x140;
+    let first_buf = region + 0x400;
+    let second_buf = first_buf + chunk as u32;
+    let first_completion = region + 0x200;
+    let second_completion = region + 0x220;
+    let first = vec![b'A'; chunk];
+    let second = vec![b'B'; chunk];
+    queue_ppc_async_write(
+        &mut loaded,
+        out_ref,
+        first_pb,
+        first_buf,
+        &first,
+        first_completion,
+    );
+    queue_ppc_async_write(
+        &mut loaded,
+        out_ref,
+        second_pb,
+        second_buf,
+        &second,
+        second_completion,
+    );
+
+    let mut received = Vec::with_capacity(chunk * 2);
+    let mut completion_order = Vec::new();
+    for _ in 0..100_000 {
+        loaded.serial_poll_host_output();
+        loop {
+            let mut readiness = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut readiness, 1, 0) };
+            if ready <= 0 || readiness.revents & libc::POLLIN == 0 {
+                break;
+            }
+            let mut read_chunk = [0u8; 65536];
+            match master.read(&mut read_chunk) {
+                Ok(0) => break,
+                Ok(read) => received.extend_from_slice(&read_chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("PTY master read failed: {error}"),
+            }
+        }
+        while let Some(completion) = loaded.pending_file_completions.pop_front() {
+            completion_order.push(completion);
+        }
+        if completion_order.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        completion_order,
+        vec![(first_pb, first_completion), (second_pb, second_completion)]
+    );
+    assert_eq!(
+        loaded.memory.read_u16_be(first_pb + 16),
+        Some(PPC_NO_ERR as u16)
+    );
+    assert_eq!(
+        loaded.memory.read_u32_be(first_pb + 40),
+        Some(chunk as u32)
+    );
+    assert_eq!(
+        loaded.memory.read_u16_be(second_pb + 16),
+        Some(PPC_NO_ERR as u16)
+    );
+    assert_eq!(
+        loaded.memory.read_u32_be(second_pb + 40),
+        Some(chunk as u32)
+    );
+    assert_eq!(received.len(), chunk * 2);
+    assert!(received[..chunk].iter().all(|byte| *byte == b'A'));
+    assert!(received[chunk..].iter().all(|byte| *byte == b'B'));
+    assert_eq!(loaded.serial_poll_host_output(), 0);
+    assert!(loaded.pending_file_completions.is_empty());
+}

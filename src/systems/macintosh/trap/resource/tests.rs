@@ -16130,3 +16130,866 @@ fn unix_serial_pty_getbuf_reports_host_input() {
     );
     assert_eq!(bus.read_long(SERIAL_TEST_CS_PARAM), 0);
 }
+
+fn serial_queue_async_read_request(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    refnum: i16,
+    pb: u32,
+    buffer: u32,
+    count: usize,
+    completion_addr: u32,
+) {
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, completion_addr);
+    bus.write_word(pb + 16, SERIAL_IN_PROGRESS);
+    bus.write_word(pb + 24, refnum as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, count as u32);
+    bus.write_long(pb + 40, 0x7777_7777);
+    call_trap_word(disp, 0xA402, cpu, bus).unwrap();
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(pb + 40), 0);
+    assert_eq!(bus.read_long(pb + 12), completion_addr);
+}
+
+fn serial_queue_async_write_request(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    refnum: i16,
+    pb: u32,
+    bytes: &[u8],
+    completion_addr: u32,
+) {
+    let buffer = bus.alloc(bytes.len() as u32);
+    bus.write_bytes(buffer, bytes);
+    bus.fill_bytes(pb, 64, 0);
+    cpu.write_reg(Register::A0, pb);
+    bus.write_long(pb + 12, completion_addr);
+    bus.write_word(pb + 16, SERIAL_IN_PROGRESS);
+    bus.write_word(pb + 24, refnum as u16);
+    bus.write_long(pb + 32, buffer);
+    bus.write_long(pb + 36, bytes.len() as u32);
+    bus.write_long(pb + 40, 0x7777_7777);
+    call_trap_word(disp, 0xA403, cpu, bus).unwrap();
+    assert_eq!(cpu.read_reg(Register::D0), 0);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(pb + 40), 0);
+    assert_eq!(bus.read_long(pb + 12), completion_addr);
+}
+
+#[cfg(all(unix, feature = "serial-unix"))]
+fn serial_drain_pty_master_available(master: &mut std::fs::File, received: &mut Vec<u8>) {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    loop {
+        let mut readiness = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut readiness, 1, 0) };
+        if ready <= 0 || readiness.revents & libc::POLLIN == 0 {
+            break;
+        }
+        let mut chunk = [0u8; 65536];
+        match master.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => received.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("PTY master read failed: {error}"),
+        }
+    }
+}
+
+#[test]
+fn serial_multiple_queued_async_writes_complete_fifo_with_exact_bytes() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let payloads = [b"first".as_slice(), b"second".as_slice(), b"third".as_slice()];
+    let pbs = [0x350000u32, 0x350100, 0x350200];
+    let completions = [0x360000u32, 0x360040, 0x360080];
+
+    for (index, payload) in payloads.iter().enumerate() {
+        serial_queue_async_write_request(
+            &mut disp,
+            &mut cpu,
+            &mut bus,
+            output,
+            pbs[index],
+            payload,
+            completions[index],
+        );
+    }
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 3);
+    assert_eq!(disp.serial_driver.output_bytes(0), b"firstsecondthird");
+    for (index, payload) in payloads.iter().enumerate() {
+        assert_eq!(bus.read_word(pbs[index] + 16), SERIAL_NO_ERR as u16);
+        assert_eq!(bus.read_long(pbs[index] + 40) as usize, payload.len());
+        assert_eq!(
+            disp.pending_file_completions.pop_front(),
+            Some(crate::process_context::PendingFileCompletion {
+                parameter_block: pbs[index],
+                completion_addr: completions[index],
+                result: SERIAL_NO_ERR,
+            })
+        );
+    }
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+fn serial_multiple_queued_async_reads_split_only_at_request_boundaries() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let first_pb = 0x350000u32;
+    let second_pb = 0x350100u32;
+    let first_buffer = bus.alloc(4);
+    let second_buffer = bus.alloc(2);
+    bus.fill_bytes(first_buffer, 4, 0xEE);
+    bus.fill_bytes(second_buffer, 2, 0xEE);
+    let first_completion = 0x360000u32;
+    let second_completion = 0x360040u32;
+
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        first_pb,
+        first_buffer,
+        4,
+        first_completion,
+    );
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        second_pb,
+        second_buffer,
+        2,
+        second_completion,
+    );
+
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"abc"), 0);
+    assert_eq!(bus.read_word(first_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_word(second_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(first_pb + 40), 0);
+    assert_eq!(bus.read_bytes(first_buffer, 4), [0xEE; 4]);
+    assert_eq!(bus.read_bytes(second_buffer, 2), [0xEE; 2]);
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"d"), 4);
+    assert_eq!(bus.read_word(first_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(first_pb + 40), 4);
+    assert_eq!(bus.read_bytes(first_buffer, 4), b"abcd");
+    assert_eq!(bus.read_word(second_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(second_pb + 40), 0);
+    assert_eq!(bus.read_bytes(second_buffer, 2), [0xEE; 2]);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: first_pb,
+            completion_addr: first_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"efgh"), 2);
+    assert_eq!(bus.read_word(second_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(second_pb + 40), 2);
+    assert_eq!(bus.read_bytes(second_buffer, 2), b"ef");
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: second_pb,
+            completion_addr: second_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, input, 2, [0u8; 12]),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(
+        bus.read_long(SERIAL_TEST_CS_PARAM),
+        2,
+        "surplus input stays buffered after the queued requests complete"
+    );
+}
+
+#[test]
+fn serial_full_duplex_pending_read_and_write_progress_independently() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let read_pb = 0x350000u32;
+    let write_pb = 0x350100u32;
+    let read_buffer = bus.alloc(2);
+    let read_completion = 0x360000u32;
+    let write_completion = 0x360040u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        read_pb,
+        read_buffer,
+        2,
+        read_completion,
+    );
+    serial_queue_async_write_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        output,
+        write_pb,
+        b"xyz",
+        write_completion,
+    );
+
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"hi"), 2);
+    assert_eq!(bus.read_word(read_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(read_pb + 40), 2);
+    assert_eq!(bus.read_bytes(read_buffer, 2), b"hi");
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(write_pb + 40), 0);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: read_pb,
+            completion_addr: read_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 1);
+    assert_eq!(disp.serial_driver.output_bytes(0), b"xyz");
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(write_pb + 40), 3);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: write_pb,
+            completion_addr: write_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    let second_read_pb = 0x350200u32;
+    let second_write_pb = 0x350300u32;
+    let second_read_buffer = bus.alloc(2);
+    let second_read_completion = 0x360080u32;
+    let second_write_completion = 0x3600c0u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        second_read_pb,
+        second_read_buffer,
+        2,
+        second_read_completion,
+    );
+    serial_queue_async_write_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        output,
+        second_write_pb,
+        b"zz",
+        second_write_completion,
+    );
+
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 1);
+    assert_eq!(bus.read_word(second_write_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_word(second_read_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(second_read_pb + 40), 0);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: second_write_pb,
+            completion_addr: second_write_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"ok"), 2);
+    assert_eq!(bus.read_word(second_read_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_bytes(second_read_buffer, 2), b"ok");
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: second_read_pb,
+            completion_addr: second_read_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn serial_pty_partial_read_accumulates_across_polls() {
+    use std::io::Write;
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path.clone());
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let pb = 0x350000u32;
+    let buffer = bus.alloc(4);
+    bus.fill_bytes(buffer, 4, 0xEE);
+    let completion = 0x360000u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        pb,
+        buffer,
+        4,
+        completion,
+    );
+
+    master.write_all(b"ab").unwrap();
+    super::super::serial::wait_for_pty_input(&slave_path);
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(pb + 40), 0);
+    assert_eq!(bus.read_bytes(buffer, 4), [0xEE; 4]);
+    assert!(disp.pending_file_completions.is_empty());
+
+    master.write_all(b"cd").unwrap();
+    super::super::serial::wait_for_pty_input(&slave_path);
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 4);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(pb + 40), 4);
+    assert_eq!(bus.read_bytes(buffer, 4), b"abcd");
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: pb,
+            completion_addr: completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn serial_pty_full_duplex_progresses_despite_backpressured_write() {
+    use std::io::{Read, Write};
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path.clone());
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let write_count = 256 * 1024usize;
+    let write_pb = 0x350000u32;
+    let write_completion = 0x360100u32;
+    let write_buffer = bus.alloc(write_count as u32);
+    bus.write_bytes(write_buffer, &vec![b'A'; write_count]);
+    bus.fill_bytes(write_pb, 64, 0);
+    cpu.write_reg(Register::A0, write_pb);
+    bus.write_long(write_pb + 12, write_completion);
+    bus.write_word(write_pb + 16, SERIAL_IN_PROGRESS);
+    bus.write_word(write_pb + 24, output as u16);
+    bus.write_long(write_pb + 32, write_buffer);
+    bus.write_long(write_pb + 36, write_count as u32);
+    call_trap_word(&mut disp, 0xA403, &mut cpu, &mut bus).unwrap();
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+
+    let read_pb = 0x350100u32;
+    let read_buffer = bus.alloc(2);
+    let read_completion = 0x360140u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        read_pb,
+        read_buffer,
+        2,
+        read_completion,
+    );
+
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(write_pb + 40), 0);
+    assert!(disp.pending_file_completions.is_empty());
+
+    master.write_all(b"ok").unwrap();
+    super::super::serial::wait_for_pty_input(&slave_path);
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 2);
+    assert_eq!(bus.read_word(read_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_bytes(read_buffer, 2), b"ok");
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: read_pb,
+            completion_addr: read_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(
+        bus.read_word(write_pb + 16),
+        SERIAL_IN_PROGRESS,
+        "backpressured write remains pending while the read completes"
+    );
+
+    let mut received = Vec::with_capacity(write_count);
+    let mut completed = false;
+    for _ in 0..100_000 {
+        disp.serial_poll_host_output(&mut bus);
+        serial_drain_pty_master_available(&mut master, &mut received);
+        if !disp.pending_file_completions.is_empty() {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "backpressured write completes after the peer drains");
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(write_pb + 40) as usize, write_count);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: write_pb,
+            completion_addr: write_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(received.len(), write_count);
+    assert!(received.iter().all(|byte| *byte == b'A'));
+
+    let second_read_pb = 0x350200u32;
+    let second_read_buffer = bus.alloc(3);
+    let second_read_completion = 0x360180u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        second_read_pb,
+        second_read_buffer,
+        3,
+        second_read_completion,
+    );
+    let write2_pb = 0x350300u32;
+    let write2_completion = 0x3601c0u32;
+    let write2_buffer = bus.alloc(2);
+    bus.write_bytes(write2_buffer, b"zz");
+    bus.fill_bytes(write2_pb, 64, 0);
+    cpu.write_reg(Register::A0, write2_pb);
+    bus.write_long(write2_pb + 12, write2_completion);
+    bus.write_word(write2_pb + 16, SERIAL_IN_PROGRESS);
+    bus.write_word(write2_pb + 24, output as u16);
+    bus.write_long(write2_pb + 32, write2_buffer);
+    bus.write_long(write2_pb + 36, 2);
+    call_trap_word(&mut disp, 0xA403, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 1);
+    assert_eq!(bus.read_word(write2_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(write2_pb + 40), 2);
+    assert_eq!(
+        bus.read_word(second_read_pb + 16),
+        SERIAL_IN_PROGRESS,
+        "pending read does not block write completion"
+    );
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: write2_pb,
+            completion_addr: write2_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    let mut second_received = [0u8; 2];
+    master.read_exact(&mut second_received).unwrap();
+    assert_eq!(&second_received, b"zz");
+
+    master.write_all(b"abc").unwrap();
+    super::super::serial::wait_for_pty_input(&slave_path);
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 3);
+    assert_eq!(bus.read_word(second_read_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_bytes(second_read_buffer, 3), b"abc");
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: second_read_pb,
+            completion_addr: second_read_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn serial_pty_read_error_reports_actual_partial_count() {
+    use std::io::Write;
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path.clone());
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let pb = 0x350000u32;
+    let buffer = bus.alloc(4);
+    let completion = 0x360000u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        pb,
+        buffer,
+        4,
+        completion,
+    );
+    let second_pb = 0x350100u32;
+    let second_buffer = bus.alloc(1);
+    bus.fill_bytes(second_buffer, 1, 0xEE);
+    let second_completion = 0x360040u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        second_pb,
+        second_buffer,
+        1,
+        second_completion,
+    );
+
+    master.write_all(b"ab").unwrap();
+    super::super::serial::wait_for_pty_input(&slave_path);
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_IN_PROGRESS);
+    assert!(disp.pending_file_completions.is_empty());
+
+    drop(master);
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 2);
+    assert_eq!(bus.read_word(pb + 16) as i16, -19);
+    assert_eq!(bus.read_long(pb + 40), 2);
+    assert_eq!(bus.read_bytes(buffer, 2), b"ab");
+    assert_eq!(bus.read_word(second_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(second_pb + 40), 0);
+    assert_eq!(bus.read_bytes(second_buffer, 1), [0xEE]);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: pb,
+            completion_addr: completion,
+            result: -19,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert_eq!(bus.read_word(second_pb + 16) as i16, -19);
+    assert_eq!(bus.read_long(second_pb + 40), 0);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: second_pb,
+            completion_addr: second_completion,
+            result: -19,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn serial_pty_write_error_reports_actual_partial_count_and_preserves_read() {
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let write_count = 64 * 1024usize;
+    let write_pb = 0x350000u32;
+    let write_completion = 0x360200u32;
+    let write_buffer = bus.alloc(write_count as u32);
+    bus.write_bytes(write_buffer, &vec![b'W'; write_count]);
+    bus.fill_bytes(write_pb, 64, 0);
+    cpu.write_reg(Register::A0, write_pb);
+    bus.write_long(write_pb + 12, write_completion);
+    bus.write_word(write_pb + 16, SERIAL_IN_PROGRESS);
+    bus.write_word(write_pb + 24, output as u16);
+    bus.write_long(write_pb + 32, write_buffer);
+    bus.write_long(write_pb + 36, write_count as u32);
+    call_trap_word(&mut disp, 0xA403, &mut cpu, &mut bus).unwrap();
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+
+    let read_pb = 0x350100u32;
+    let read_buffer = bus.alloc(2);
+    let read_completion = 0x360240u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        read_pb,
+        read_buffer,
+        2,
+        read_completion,
+    );
+
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+    let mut transferred = Vec::new();
+    serial_drain_pty_master_available(&mut master, &mut transferred);
+    assert!(
+        !transferred.is_empty(),
+        "the PTY must accept a partial write before backpressure"
+    );
+    assert!(transferred.len() < write_count);
+
+    drop(master);
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 1);
+    assert_eq!(bus.read_word(write_pb + 16) as i16, -20);
+    assert_eq!(bus.read_long(write_pb + 40) as usize, transferred.len());
+    assert_eq!(
+        bus.read_word(read_pb + 16),
+        SERIAL_IN_PROGRESS,
+        "a genuine write error must not discard the pending read"
+    );
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: write_pb,
+            completion_addr: write_completion,
+            result: -20,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    disp.serial_poll_host_input(&mut bus);
+    assert_eq!(bus.read_word(read_pb + 16) as i16, -19);
+    assert_eq!(bus.read_long(read_pb + 40), 0);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: read_pb,
+            completion_addr: read_completion,
+            result: -19,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn serial_interrupted_and_wouldblock_host_io_retry_without_error() {
+    use std::io::{Read, Write};
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path.clone());
+    let (output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let write_pb = 0x350000u32;
+    let write_completion = 0x360300u32;
+    serial_queue_async_write_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        output,
+        write_pb,
+        b"hi",
+        write_completion,
+    );
+    disp.serial_driver.with_mut(|driver| {
+        driver.inject_host_write_error(0, std::io::ErrorKind::WouldBlock);
+        driver.inject_host_write_error(0, std::io::ErrorKind::Interrupted);
+    });
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_IN_PROGRESS);
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 1);
+    assert_eq!(bus.read_word(write_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(write_pb + 40), 2);
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: write_pb,
+            completion_addr: write_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    let mut sent = [0u8; 2];
+    master.read_exact(&mut sent).unwrap();
+    assert_eq!(&sent, b"hi");
+
+    let read_pb = 0x350100u32;
+    let read_buffer = bus.alloc(2);
+    let read_completion = 0x360340u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        read_pb,
+        read_buffer,
+        2,
+        read_completion,
+    );
+    master.write_all(b"ok").unwrap();
+    super::super::serial::wait_for_pty_input(&slave_path);
+    disp.serial_driver.with_mut(|driver| {
+        driver.inject_host_read_error(0, std::io::ErrorKind::WouldBlock);
+        driver.inject_host_read_error(0, std::io::ErrorKind::Interrupted);
+    });
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert_eq!(bus.read_word(read_pb + 16), SERIAL_IN_PROGRESS);
+    assert_eq!(bus.read_long(read_pb + 40), 0);
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert_eq!(bus.read_word(read_pb + 16), SERIAL_IN_PROGRESS);
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 2);
+    assert_eq!(bus.read_word(read_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_bytes(read_buffer, 2), b"ok");
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: read_pb,
+            completion_addr: read_completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn serial_poll_drains_host_input_until_request_completes() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, std::path::PathBuf::from("/dev/zero"));
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let count = 10_000usize;
+    let pb = 0x350000u32;
+    let buffer = bus.alloc(count as u32);
+    bus.fill_bytes(buffer, count as u32, 0xEE);
+    let completion = 0x360000u32;
+    serial_queue_async_read_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        input,
+        pb,
+        buffer,
+        count,
+        completion,
+    );
+
+    assert_eq!(disp.serial_poll_host_input(&mut bus), count);
+    assert_eq!(bus.read_word(pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(pb + 40) as usize, count);
+    assert!(bus.read_bytes(buffer, count).iter().all(|byte| *byte == 0));
+    assert_eq!(
+        disp.pending_file_completions.pop_front(),
+        Some(crate::process_context::PendingFileCompletion {
+            parameter_block: pb,
+            completion_addr: completion,
+            result: SERIAL_NO_ERR,
+        })
+    );
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_input(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn serial_pty_multiple_queued_writes_complete_fifo_with_exact_bytes() {
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let chunk = 32 * 1024usize;
+    let first_pb = 0x350000u32;
+    let first_completion = 0x360400u32;
+    let second_pb = 0x350100u32;
+    let second_completion = 0x360440u32;
+    let first = vec![b'A'; chunk];
+    let second = vec![b'B'; chunk];
+    serial_queue_async_write_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        output,
+        first_pb,
+        &first,
+        first_completion,
+    );
+    serial_queue_async_write_request(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        output,
+        second_pb,
+        &second,
+        second_completion,
+    );
+    assert!(disp.pending_file_completions.is_empty());
+
+    let mut received = Vec::with_capacity(chunk * 2);
+    let mut completion_order = Vec::new();
+    for _ in 0..100_000 {
+        disp.serial_poll_host_output(&mut bus);
+        serial_drain_pty_master_available(&mut master, &mut received);
+        while let Some(completion) = disp.pending_file_completions.pop_front() {
+            completion_order.push(completion);
+        }
+        if completion_order.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        completion_order,
+        vec![
+            crate::process_context::PendingFileCompletion {
+                parameter_block: first_pb,
+                completion_addr: first_completion,
+                result: SERIAL_NO_ERR,
+            },
+            crate::process_context::PendingFileCompletion {
+                parameter_block: second_pb,
+                completion_addr: second_completion,
+                result: SERIAL_NO_ERR,
+            },
+        ]
+    );
+    assert_eq!(bus.read_word(first_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(first_pb + 40) as usize, chunk);
+    assert_eq!(bus.read_word(second_pb + 16), SERIAL_NO_ERR as u16);
+    assert_eq!(bus.read_long(second_pb + 40) as usize, chunk);
+    assert_eq!(received.len(), chunk * 2);
+    assert!(received[..chunk].iter().all(|byte| *byte == b'A'));
+    assert!(received[chunk..].iter().all(|byte| *byte == b'B'));
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}

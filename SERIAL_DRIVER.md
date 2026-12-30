@@ -135,17 +135,38 @@ synchronous wait results.
   flush failure (`controlErr`) the pending queues remain intact and no
   completions are delivered (Inside Macintosh: Devices). PowerPC `PBControl`
   csCode 1 now routes through the same cancellation path as 68K.
-- **Task-004 continuation.** The shared transport progress above is already
-  in place; Task-004 completes the remaining deterministic regression
-  coverage (multiple queued write FIFO ordering, full-duplex independent
-  progress, partial-read accumulation across polls, `WouldBlock`/`Interrupted`
-  retry, genuine-error actual counts, and bounded PTY synchronization) and
-  finalizes the combined Task-003/004 review checkpoint.
+- **Task-004 host transport coverage.** Guest completion follows full-request
+  counts in FIFO order rather than POSIX read/write return sizes. Pending reads
+  accumulate host bytes across polls until the head request's full
+  `ioReqCount` is satisfied, and surplus input remains buffered or flows to the
+  next queued read only after the head completes. Pending writes retain their
+  unwritten suffix and transfer sequentially in FIFO order until each full
+  count is written. Polling drains available host progress until backpressure,
+  no progress, or request completion.
+  Non-blocking `WouldBlock`/`EAGAIN` and `Interrupted` on host read or write are
+  temporary backpressure: outstanding requests remain pending and retry on
+  later polls without completing or returning `readErr`/`writErr`. Genuine host
+  failures complete with `readErr`/`writErr` and report bytes actually
+  transferred so far in `ioActCount`; only the attempted head request completes
+  with the error, so later queued requests remain pending for subsequent polls,
+  a read failure does not discard pending writes, and a write failure does not
+  discard pending reads. Full-duplex read
+  and write requests progress independently, including when one direction is
+  backpressured; KillIO still cancels both directions once with `abortErr` and
+  zero count. The shared Unix host read/write error classifier is centralized
+  in `trap/serial.rs`; test-only fault injection covers deterministic
+  `WouldBlock`/`Interrupted` retry, while PTY and `/dev/full` fixtures cover
+  partial-transfer error counts on both 68K and PPC paths.
 
-Task-003 verification at this checkpoint:
+Task-003/004 verification at this checkpoint:
 `cargo test --locked --lib --features test-support,serial-unix --profile dev -- serial`
-passed 74 tests with 0 failures (9,266 filtered out), including the consolidated
-PPC async-write coverage and a runner-level 68K parking/resume check.
+passed 89 tests with 0 failures (9,266 filtered out), including the consolidated
+PPC async-write coverage, a runner-level 68K parking/resume check, multiple
+queued write FIFO ordering on both CPU paths (synthetic and PTY-backed),
+multi-read boundary splitting, partial read accumulation across polls,
+full-duplex independent progress, PTY hangup and `/dev/full` genuine errors with
+actual counts, host `WouldBlock`/`Interrupted` retry, and single-poll host input
+draining. Existing Linux termios configuration/control tests remain intact.
 
 ## Comparative audit (2026-12-29)
 
