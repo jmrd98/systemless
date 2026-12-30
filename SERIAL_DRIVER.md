@@ -244,6 +244,111 @@ logical open state explicit:
   passed 102 tests with 0 failures (9,266 filtered out), and
   `git diff --check 93fe79ad3..HEAD` reported no whitespace errors.
 
+## Integrated regression verification and contract closure (2026-12-30)
+
+Task-006 completes the Phase 2 regression coverage and records the final
+documented contract and limitations. The implementation behavior is unchanged
+in this task; the integration tests cover the cross-cutting paths and
+boundary conditions that individual task suites could not establish alone.
+
+### Coverage added/completed
+
+- **68K/PPC/runner integration:** real shared-channel state is observed through
+  both CPU paths; runner-configured PTY paths drive a 68K synchronous write and
+  a PPC synchronous read on the same channel; configured serial paths reach
+  both the 68K dispatcher and an installed native PPC application.
+- **Guest completion callbacks:** runner tests execute actual 68K
+  `fire_file_completion_callback` delivery and PPC completion-callback
+  delivery, asserting that the guest completion routine runs exactly once with
+  final `ioResult`/`ioActCount`, guest buffer contents, and preserved
+  parameter-block state; cancellation and close deliver `abortErr` callbacks
+  exactly once with zero counts and no late completion.
+- **FIFO, partial transfers, full duplex, and lifecycle:** multiple queued
+  writes complete in exact FIFO byte order on 68K and PPC (synthetic and PTY);
+  partial reads accumulate across polls; full-duplex read and write progress
+  independently even when one direction is backpressured; repeated open,
+  close-once (no reference counting), reopen, close with parked synchronous
+  read/write, and stale completion suppression are covered; absent-unit
+  `badUnitErr` coverage is preserved under the renamed serial test.
+- **Pipe command rejection and host errors:** configured paths beginning with
+  `|` are rejected as `openErr` on 68K and PPC without creating the shell
+  marker/child; PPC configured host open errors clear the refnum; synchronous
+  PPC host read/write errors propagate `readErr`/`writErr` with zero actual
+  count; PTY hangup and `/dev/full` write errors preserve actual partial
+  counts.
+- **Status/controls and termios effects:** PPC `PBStatus` covers `0x8000`
+  version/date bytes with guest-memory guards and unsupported status codes
+  returning `statusErr`; Linux PTY break controls (11/12) reach host ioctls
+  and map host failures to `controlErr`; PTY modem-line controls (17/18/30/31)
+  return `controlErr` when the host lacks those lines while leaving the
+  channel usable; end-to-end 68K guest control dispatch applies `SerReset`
+  config, baud changes, and `HUPCL` options to host termios and verifies
+  readback.
+- **PTY readiness:** PTY tests use deterministic payloads and bounded
+  `poll(POLLIN)`/readiness synchronization (`wait_for_pty_input` or poll
+  helpers) rather than arbitrary sleeps or accepting zero counts.
+- **Optional backend isolation:** configured-path open fails cleanly as
+  `openErr` without `serial-unix`; the library compiles with and without the
+  feature; `libc` remains an optional dependency only for the feature; CLI
+  path validation remains intact.
+
+### Established Apple contract decisions and InterfaceLib evidence
+
+The contract decisions recorded above are treated as authoritative for both
+CPU paths rather than treating 68K behavior as the oracle: canonical negative
+Device Manager driver references (complement of unit number, no per-open
+refcount), synchronous requests parking without blocking the host thread and
+completing only at the full requested count, partial host transfers and
+`WouldBlock`/`Interrupted` as backpressure, `KillIO` cancellation only on
+successful driver control, async control/status returning `noErr`/`ioResult=1`
+and completing once later, guest parameter-block lifetime until completion
+(copying write bytes is an implementation safety measure, not permission for
+guests to reuse buffers), open/close lifecycle semantics, and 68K `Serial.h`
+convenience routines as `OSTraps.a`/InterfaceLib glue over `_Control`/`_Status`
+rather than trap-table entries.
+
+Universal Interfaces 3.6 `Devices.p`/`.h` declarations establish that
+`PBKillIOSync`, `PBKillIOAsync`, `PBKillIOImmed`, `PBControlAsync`, and
+`PBStatusAsync` are InterfaceLib 7.1+ non-Carbon CFM symbols (System 7.1
+declares the first four except `PBKillIOImmed`); no independent InterfaceLib
+CFM export table/PEF exists in the corpus, so the PPC import mappings rest on
+those header availability declarations, not a fabricated export table.
+PPC serial opening is through `OpenDriver`; PPC `PBOpen` remains the File
+Manager path.
+
+### Verification
+
+Observed in this checkpoint:
+
+- `PKG_CONFIG_PATH=/home/jmr/devel/scratch/alsa-dev/pkgconfig cargo test --locked --lib --features test-support,serial-unix --profile dev -- serial`
+  — PASS: 119 passed, 0 failed, 0 ignored (9,265 filtered out).
+- `git diff --check 93fe79ad3..HEAD` — PASS (no whitespace errors).
+
+The broader Task-006 gate listed in the PRD (`test-support,serial-unix`,
+`test-support,debug,serial-unix`, binary tests, `--no-default-features` check,
+and release builds with/without `serial-unix`) is reserved for the coordinator
+checkpoint after review and is not claimed as run here.
+
+### Explicit remaining limitations
+
+- Cumulative error counters (`cumErrs`) are not accumulated from live host
+  modem-status transitions, and live modem-line/handshake/break behavior is
+  limited to the host backend capabilities actually available (for example,
+  Linux PTYs return `controlErr` for CTS/DSR/DCD/RTS/DTR line ioctls, while
+  break set/clear is supported through `TIOCSBRK`/`TIOCCBRK`); unsupported
+  effects return documented `controlErr` rather than emulating hardware.
+- Low-memory initial serial configuration on open is not modeled; the driver
+  applies an explicit config, not a boot-time `SerReset`/low-memory default.
+- Control capabilities beyond Linux (and unsupported Linux devices) are
+  documented `controlErr`; no cross-platform terminal-effect emulation is
+  claimed.
+- Open serial references and pending serial I/O are deliberately not preserved
+  across process switches (`detached_vfs_snapshot` requires reopen); guest code
+  must reopen driver entries after an app switch.
+- Phase 3 guest-level application acceptance using the existing external serial
+  exerciser (including comparative BasiliskII/Snow runs where connectivity
+  permits) is deferred. No guest application acceptance is claimed complete.
+
 ## Comparative audit (2026-12-29)
 
 Scope: the implemented Device Manager serial path, compared against this document’s contract, Apple System 7.1 `Serial.h`, BasiliskII `serial.cpp` / `Unix/serial_unix.cpp`, and Snow’s SCC/bridge implementation. This is a source audit, not a claim of runtime differential parity. No implementation changes or new tests were made for the audit.
@@ -256,33 +361,32 @@ Scope: the implemented Device Manager serial path, compared against this documen
 | Open / close | Classic driver refnums and operations. | Output open opens configured path; input open is a no-op; open I/O before output open returns `notOpenErr`; close tears down output channel. | Configured output opens the channel; input open is a no-op; shared state supports both sides. Mostly aligned. | Bridge enable/disable lifecycle is emulator-command based. Not an open/close parity oracle. |
 | Controls | `SerReset`, baud, handshake, break, and related controls have defined guest-visible results. | Applies supported configuration/control effects to host serial device; unsupported controls return documented errors. | Applies supported termios, flush, modem-line, and break effects to the opened host device; readback mismatch returns `controlErr`. Apple break set/clear semantics differ from BasiliskII's timed break/no-op clear and are documented below. | SCC register writes affect emulated UART/interrupt state; these are hardware-register semantics, not Device Manager control codes. |
 | Read/write | Guest observes result, actual count, bytes, completion. Classic `readErr` is -19; `writErr` is -20. | Host I/O errors complete with read/write errors; partial counts can be reported. | Sync host failures map to `readErr`/`writErr`; nonblocking “no data” remains distinct. PTY read failure and deterministic `/dev/full` write failure are covered by focused tests. | SCC TX bytes queue then drain to bridge; bridge RX bytes inject into SCC when RX is enabled. Useful byte-path reference only. |
-| Async / cancellation | Device Manager queues PB requests FIFO before driver dispatch; pending requests complete once; KillIO cancels pending work with abort result. | Tracks read/write requests separately and resolves completion/cancellation. | Pending reads queue FIFO; pending writes queue and complete on host polling. 68K and PPC PTY tests verify partial-write counts and delivered bytes; PBKillIO aborts a queued 68K read and write together, and KillIO cancellation is covered for queued writes. Multi-write FIFO ordering and full-duplex behavior remain unverified. | No PB request/completion or KillIO model. SCC RX/TX interrupts are not equivalent to Device Manager async completion. |
+| Async / cancellation | Device Manager queues PB requests FIFO before driver dispatch; pending requests complete once; KillIO cancels pending work with abort result. | Tracks read/write requests separately and resolves completion/cancellation. | Pending reads and writes queue FIFO and complete once on host polling. Task-004/006 verify multiple queued write FIFO order, partial-write counts, full-duplex independent progress, KillIO/PBKillIO cancellation of both directions, and runner completion-callback delivery on both 68K and PPC. | No PB request/completion or KillIO model. SCC RX/TX interrupts are not equivalent to Device Manager async completion. |
 | Status / version | Apple `SerStaRec` is six bytes. System 7.1 `OSTraps.a` `SerStatus` copies the first four `csParam` bytes and next two verbatim; BasiliskII's `sta*` offsets 0–5 match that order. | Writes the eight-byte PBStatus payload; `0x8000` returns version 9 and date 1997/06. | PBStatus writes eight bytes in BasiliskII order; PPC SerStatus copies the first six. `0x8000` returns the matching version/date. | SCC reports register/interrupt state such as RX availability, TX state, and DCD; not `SerStatus`/`SerGetBuf`. |
 | Snapshot / lifecycle | No snapshot semantics specified by the classic API. | Host channel lifecycle is owned by its serial driver. | Snapshot clone drops the host `File` and pending reads, clears `output_open`, and preserves the configured path. A detached clone must reopen the path before host I/O; it cannot fall back to synthetic output capture. | No matching Device Manager snapshot lifecycle. |
 | Host bridge / scheduling | Not a Device Manager contract. | Unix serial backend polls/serves host device through its own channel machinery. | 68K and PPC use shared state but separate routing/polling paths; equivalence requires guest-visible tests on each path. | `core/src/emulator/mod.rs` pumps both channels each tick batch: drain SCC TX to `write_from_scc`, poll bridge, inject `read_to_scc` bytes through `push_rx`. `core/src/mac/serial_bridge.rs` provides nonblocking PTY/TCP. |
 
 ### Requirement status
 
-- **Broadly aligned:** configured output open, input-open no-op, shared A/B channel, and host path wiring into 68K/PPC state.
-- **Not conformant / incomplete:** multi-write FIFO ordering, full-duplex behavior, and 68K/PPC guest-visible control parity remain to be established.
-- **Resolved:** host read/write errors map to classic `readErr`/`writErr`; nonblocking “no data” remains distinct. PBStatus writes eight bytes; Apple System 7.1's public SerStatus copies the first six verbatim into the six-byte `SerStaRec`; `0x8000` returns BasiliskII's version/date. Two queued async reads complete FIFO through 68K and PPC. Async writes preserve host partial counts and complete through both CPU paths; PBKillIO aborts pending 68K reads and writes with `abortErr`, and KillIO cancellation is covered for queued writes. Unix controls apply and verify supported termios effects; unsupported readback returns `controlErr`. Detached clones clear open state and must reopen the configured backend.
-- **Not established:** full guest-visible parity for controls across 68K/PPC, convenience routines, and full-duplex/multiple-write ordering.
+- **Broadly aligned:** configured output open, input-open no-op, shared A/B channel, canonical driver-reference lifecycle, and host path wiring into 68K/PPC state.
+- **Resolved during Tasks 002–006 (this audit's earlier “not established” items):** multi-write FIFO ordering, full-duplex independent progress, partial transfer accumulation, 68K/PPC guest-visible control dispatch and Linux termios/break/modem-line host effects, PPC `SerGetBuf`/status/async imports and `0x8000`/unsupported status behavior, runner completion-callback delivery, pipe-command rejection, and optional-backend isolation. Host read/write errors map to classic `readErr`/`writErr`; nonblocking “no data” remains distinct. PBStatus writes eight bytes; Apple System 7.1's public SerStatus copies the first six verbatim into the six-byte `SerStaRec`; `0x8000` returns BasiliskII's version/date. Two queued async reads complete FIFO through 68K and PPC. Async writes preserve host partial counts and complete through both CPU paths; PBKillIO aborts pending 68K reads and writes with `abortErr`, and KillIO cancellation is covered for queued writes. Unix controls apply and verify supported termios effects; unsupported readback returns `controlErr`. Detached clones clear open state and must reopen the configured backend.
+- **Not established (explicit limitations):** guest application-level acceptance (Phase 3 deferred), live hardware modem-line/cumulative-error emulation, low-memory initial config on open, non-Linux control capability beyond documented `controlErr`, and open-ref/pending-I/O preservation across process switches. No guest application acceptance claim is made.
 - **No Snow Device Manager parity claim:** Snow is an independent SCC hardware/bridge implementation. Its byte transport path is a comparison reference; its SCC register, interrupt, tick-pump, and no-client discard semantics are not Device Manager semantics.
 
 ### Code-quality assessment
 
 The implementation has a useful shared per-port state and preserves the no-backend synthetic compatibility path. The Unix backend is opt-in, and the 68K/PPC paths converge on shared channel state rather than maintaining independent physical channels.
 
-The remaining correctness risks are localized and observable: multi-write FIFO order, full-duplex operation, and PPC guest-visible control parity remain unestablished. Separate 68K/PPC dispatch and polling paths still need guest-boundary coverage for controls and convenience routines. Focused serial tests cover host errors, status layouts, FIFO async reads, partial async writes on both CPU paths, KillIO cancellation, actual PTY control effects, and detached-clone re-open behavior; they do not establish the remaining contracts.
+The earlier audit risks (multi-write FIFO order, full-duplex operation, PPC guest-visible control parity, and 68K/PPC control/convenience coverage) are addressed by the Tasks 003–006 regression suites, including runner-level completion callbacks and deterministic PTY readiness. Remaining limitations are explicit rather than unverified gaps: `cumErrs`/live modem lines, low-memory initial serial configuration on open, non-Linux control capabilities, process-switch open-ref preservation, and the deferred Phase 3 guest-application acceptance milestone.
 
 ### Prioritized corrective and differential-test plan
 
 1. **Preserve distinct status buffer sizes without changing field order.** PBStatus writes eight bytes; public SerStatus returns the first six verbatim. Keep guard-byte assertions on both paths and include `0x8000`.
 2. **Correct I/O error semantics and preserve host read errors.** Distinguish “no bytes available” from an actual host failure; assert exact guest `ioResult`, D0, and `ioActCount` for read and write failures.
-3. **Preserve Device Manager FIFO request dispatch.** Pending reads queue FIFO and complete once through 68K and PPC. Pending writes now queue, report actual partial host counts, and can be canceled by KillIO through both paths. Still verify close/delayed completion and multiple-write FIFO order; do not reject a second same-direction request or overwrite the first.
+3. **Preserve Device Manager FIFO request dispatch.** Pending reads and writes queue FIFO and complete once through 68K and PPC. Tasks 004/006 verify multiple-write FIFO order, full-duplex independent progress, and close/delayed completion suppression on both paths; do not reject a second same-direction request or overwrite the first.
 4. **Fix detached snapshot lifecycle.** Confirm clone semantics at call sites. Preserve the configured path, clear `output_open` when the backend `File` is dropped, and require a successful reopen before host I/O.
 5. **Apply supported control effects or return a truthful documented result.** Implemented in `fix(serial): apply Unix control effects`; verify the remaining 68K/PPC guest-visible path parity without treating POSIX internals as guest API.
-6. **Run black-box coverage through both CPU paths.** Reuse guest-visible contract cases for 68K and PPC, especially open state, errors, async completion/cancellation, and status.
+6. **Run black-box coverage through both CPU paths.** Reuse guest-visible contract cases for 68K and PPC, especially open state, errors, async completion/cancellation, status, controls, and runner completion delivery. Task-006 establishes this at the emulator/runner boundary; guest-application acceptance remains Phase 3.
 7. **Use Snow only for a transport-level PTY comparison.** A PTY fixture can compare bidirectional byte delivery and buffering with each system’s own guest-facing boundary. Snow’s SCC interrupts are not an oracle for PB completion/status. Validate readiness with bounded `poll(POLLIN)` before asserting incoming PTY bytes; do not use arbitrary sleeps or accept zero counts.
 
 ### Evidence and limits
@@ -371,9 +475,13 @@ Existing regression guards to preserve:
 
 - `pbopen_synthetic_driver_refnum_supports_read_write_close` in
   `src/systems/macintosh/trap/resource/tests.rs` pins the legacy no-backend
-  synthetic behavior.
-- `pb_read_async_to_empty_driver_unit_fails_without_completion` pins #7186:
-  async read to negative refnum `-1` returns `badUnitErr` with no completion.
+  synthetic behavior (Task-006 also adds
+  `serial_unconfigured_synthetic_driver_names_preserve_compatibility` for the
+  remaining synthetic serial names).
+- `serial_pb_read_async_to_empty_driver_unit_fails_without_completion`
+  (formerly `pb_read_async_to_empty_driver_unit_fails_without_completion`)
+  pins #7186: async read to negative refnum `-1` returns `badUnitErr` with no
+  completion.
 
 ## BasiliskII functional target (classic Device Manager API)
 

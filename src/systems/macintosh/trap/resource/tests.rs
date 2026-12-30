@@ -8123,7 +8123,7 @@ fn pb_read_async_queues_completion_and_leaves_ioresult_in_progress() {
 }
 
 #[test]
-fn pb_read_async_to_empty_driver_unit_fails_without_completion() {
+fn serial_pb_read_async_to_empty_driver_unit_fails_without_completion() {
     // DeviceMgr.a IORWCS: MapUnit rejects an empty unit with badUnitErr in
     // D0 and ioResult before queueing, so the completion routine never runs.
     // Command HQ polls refnum -1 with async reads; a completion per call made
@@ -14886,6 +14886,7 @@ const SERIAL_TEST_CS_PARAM: u32 = SERIAL_TEST_PB + 28;
 const SERIAL_NO_ERR: i16 = 0;
 const SERIAL_CONTROL_ERR: i16 = -17;
 const SERIAL_STATUS_ERR: i16 = -18;
+const SERIAL_OPEN_ERR: i16 = -23;
 const SERIAL_NOT_OPEN_ERR: i16 = -28;
 const SERIAL_PARAM_ERR: i16 = -50;
 const SERIAL_IN_PROGRESS: u16 = 1;
@@ -17330,4 +17331,342 @@ fn serial_pty_multiple_queued_writes_complete_fifo_with_exact_bytes() {
     assert!(received[chunk..].iter().all(|byte| *byte == b'B'));
     assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
     assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn serial_pipe_command_path_is_rejected_with_open_err_without_shell_execution() {
+    let marker = std::env::temp_dir().join(format!(
+        "systemless-serial-pipe-marker-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let command = format!("|touch {}", marker.display());
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, std::path::PathBuf::from(command.clone()));
+    disp.configure_serial_port_path(1, std::path::PathBuf::from(command));
+
+    for name in [b".AOut".as_slice(), b".BOut".as_slice()] {
+        let pb = SERIAL_TEST_PB;
+        bus.fill_bytes(pb, 64, 0);
+        setup_param_block(&mut bus, &mut cpu, pb, name);
+        bus.write_word(pb + 16, 0x7FFF);
+        bus.write_word(pb + 24, 0x7777);
+
+        call(&mut disp, false, 0x00, &mut cpu, &mut bus).unwrap();
+
+        assert_eq!(
+            cpu.read_reg(Register::D0) as i32,
+            SERIAL_OPEN_ERR as i32,
+            "PBOpen({}) must reject pipe syntax as openErr",
+            String::from_utf8_lossy(name)
+        );
+        assert_eq!(bus.read_word(pb + 16) as i16, SERIAL_OPEN_ERR);
+        assert_eq!(bus.read_word(pb + 24), 0);
+        assert!(disp.synthetic_drivers.is_empty());
+    }
+    assert!(
+        !marker.exists(),
+        "pipe-command syntax must not execute a shell child"
+    );
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn serial_pty_break_controls_reach_host_ioctl_and_map_failures_to_control_err() {
+    let (_master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    for code in [11u16, 12] {
+        assert_eq!(
+            serial_test_control(&mut disp, &mut cpu, &mut bus, output, code, [0u8; 12]),
+            SERIAL_NO_ERR,
+            "Linux PTY supports serial break csCode {code}"
+        );
+    }
+
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, std::path::PathBuf::from("/dev/null"));
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    for code in [11u16, 12] {
+        assert_eq!(
+            serial_test_control(&mut disp, &mut cpu, &mut bus, output, code, [0u8; 12]),
+            SERIAL_CONTROL_ERR,
+            "host break ioctl failure maps to controlErr for csCode {code}"
+        );
+    }
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn serial_pty_modem_line_controls_return_control_err_when_host_lacks_lines() {
+    use std::io::Read;
+
+    let (mut master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    for code in [17u16, 18, 30, 31] {
+        assert_eq!(
+            serial_test_control(&mut disp, &mut cpu, &mut bus, output, code, [0u8; 12]),
+            SERIAL_CONTROL_ERR,
+            "Linux PTY has no modem-line ioctl for serial csCode {code}"
+        );
+    }
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"ok"),
+        (SERIAL_NO_ERR, 2),
+        "modem-line controlErr must leave the serial channel usable"
+    );
+    let mut received = [0u8; 2];
+    master.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"ok");
+}
+
+#[test]
+#[cfg(all(unix, feature = "serial-unix"))]
+fn serial_guest_control_dispatch_applies_host_termios_effects() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let (_master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path.clone());
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let observer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(&slave_path)
+        .expect("open PTY slave observer");
+    let current_termios = || {
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(observer.as_raw_fd(), &mut termios) },
+            0,
+            "tcgetattr on PTY slave"
+        );
+        termios
+    };
+
+    let mut config = [0u8; 12];
+    config[0..2].copy_from_slice(&0xCC0Au16.to_be_bytes());
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 8, config),
+        SERIAL_NO_ERR
+    );
+    let termios = current_termios();
+    assert_eq!(termios.c_cflag & libc::CSIZE, libc::CS8);
+    assert_ne!(termios.c_cflag & libc::CSTOPB, 0);
+    assert_eq!(termios.c_cflag & libc::PARENB, 0);
+    assert_eq!(unsafe { libc::cfgetispeed(&termios) }, libc::B9600);
+    assert_eq!(unsafe { libc::cfgetospeed(&termios) }, libc::B9600);
+
+    let mut baud = [0u8; 12];
+    baud[0..2].copy_from_slice(&19200u16.to_be_bytes());
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 13, baud),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_word(SERIAL_TEST_CS_PARAM), 19200);
+    let termios = current_termios();
+    assert_eq!(unsafe { libc::cfgetispeed(&termios) }, libc::B19200);
+    assert_eq!(unsafe { libc::cfgetospeed(&termios) }, libc::B19200);
+
+    let mut options = [0u8; 12];
+    options[0] = 0x80; // Preserve DTR clears HUPCL.
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 16, options),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(current_termios().c_cflag & libc::HUPCL, 0);
+    options[0] = 0;
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 16, options),
+        SERIAL_NO_ERR
+    );
+    assert_ne!(current_termios().c_cflag & libc::HUPCL, 0);
+}
+
+#[test]
+fn serial_unconfigured_synthetic_driver_names_preserve_compatibility() {
+    for name in [b".AOut".as_slice(), b".BIn".as_slice(), b".BOut".as_slice()] {
+        let (mut disp, mut cpu, mut bus) = setup();
+        let pb = SERIAL_TEST_PB;
+        bus.fill_bytes(pb, 64, 0);
+        setup_param_block(&mut bus, &mut cpu, pb, name);
+        call(&mut disp, false, 0x00, &mut cpu, &mut bus).unwrap();
+        assert_eq!(
+            cpu.read_reg(Register::D0),
+            0,
+            "PBOpen({}) should keep synthetic compatibility",
+            String::from_utf8_lossy(name)
+        );
+        let refnum = bus.read_word(pb + 24);
+        assert!(disp.synthetic_drivers.contains_key(&refnum));
+
+        let buffer = bus.alloc(4);
+        bus.fill_bytes(pb, 64, 0);
+        cpu.write_reg(Register::A0, pb);
+        bus.write_word(pb + 24, refnum);
+        bus.write_long(pb + 32, buffer);
+        bus.write_long(pb + 36, 3);
+        call(&mut disp, false, 0x02, &mut cpu, &mut bus).unwrap();
+        assert_eq!(cpu.read_reg(Register::D0), 0);
+        assert_eq!(bus.read_long(pb + 40), 0);
+
+        bus.write_long(pb + 36, 3);
+        call(&mut disp, false, 0x03, &mut cpu, &mut bus).unwrap();
+        assert_eq!(cpu.read_reg(Register::D0), 0);
+        assert_eq!(bus.read_long(pb + 40), 3);
+
+        call(&mut disp, false, 0x01, &mut cpu, &mut bus).unwrap();
+        assert_eq!(cpu.read_reg(Register::D0), 0);
+        assert!(!disp.synthetic_drivers.contains_key(&refnum));
+    }
+}
+
+#[test]
+fn serial_double_open_single_close_does_not_keep_entry_open() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let output = open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut");
+    assert_eq!(
+        open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut"),
+        output,
+        "repeated open returns the same canonical driver reference"
+    );
+    assert_eq!(
+        serial_test_close(&mut disp, &mut cpu, &mut bus, output),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"x"),
+        (SERIAL_NOT_OPEN_ERR, 0),
+        "one close closes the driver entry; there is no per-open refcount"
+    );
+    assert_eq!(
+        serial_test_status(&mut disp, &mut cpu, &mut bus, output, 2, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+    assert_eq!(
+        serial_test_control(&mut disp, &mut cpu, &mut bus, output, 9, [0u8; 12]),
+        SERIAL_NOT_OPEN_ERR
+    );
+    assert_eq!(
+        serial_test_close(&mut disp, &mut cpu, &mut bus, output),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(
+        open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut"),
+        output
+    );
+    assert_eq!(
+        serial_test_write_bytes(&mut disp, &mut cpu, &mut bus, output, b"y"),
+        (SERIAL_NO_ERR, 1)
+    );
+    assert_eq!(disp.serial_driver.output_bytes(0), b"y");
+    assert_eq!(
+        serial_test_close(&mut disp, &mut cpu, &mut bus, 0x1234),
+        -51,
+        "unknown non-serial refs keep existing close dispatch error"
+    );
+}
+
+#[test]
+fn serial_input_close_aborts_parked_synchronous_read_once() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (_output, input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let read_pb = 0x350000u32;
+    let buffer = bus.alloc(2);
+    bus.fill_bytes(read_pb, 64, 0);
+    cpu.write_reg(Register::A0, read_pb);
+    bus.write_long(read_pb + 12, 0x360000);
+    bus.write_word(read_pb + 16, 0x7777);
+    bus.write_word(read_pb + 24, input as u16);
+    bus.write_long(read_pb + 32, buffer);
+    bus.write_long(read_pb + 36, 2);
+    call(&mut disp, false, 0x02, &mut cpu, &mut bus).unwrap();
+    assert_eq!(disp.pending_serial_sync, Some(read_pb));
+
+    assert_eq!(
+        serial_test_close(&mut disp, &mut cpu, &mut bus, input),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_word(read_pb + 16) as i16, -27);
+    assert_eq!(bus.read_long(read_pb + 40), 0);
+    assert_eq!(bus.read_long(read_pb + 12), 0);
+    assert_eq!(disp.pending_serial_sync, Some(read_pb));
+    assert!(disp.service_pending_serial_sync(&mut cpu));
+    assert_eq!(cpu.read_reg(Register::D0) as i32 as i16, -27);
+    assert_eq!(disp.pending_serial_sync, None);
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_receive_input(&mut bus, 0, b"late"), 0);
+    assert!(disp.pending_file_completions.is_empty());
+}
+
+#[test]
+#[cfg(all(unix, target_os = "linux", feature = "serial-unix"))]
+fn serial_output_close_aborts_parked_synchronous_write_once() {
+    let (_master, slave_path) = open_test_pty();
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, slave_path);
+    let (output, _input) = open_serial_test_pair(&mut disp, &mut cpu, &mut bus);
+    let write_pb = 0x350000u32;
+    let count = 256 * 1024usize;
+    let buffer = bus.alloc(count as u32);
+    bus.write_bytes(buffer, &vec![b'W'; count]);
+    let completion = 0x360000u32;
+    bus.fill_bytes(write_pb, 64, 0);
+    cpu.write_reg(Register::A0, write_pb);
+    bus.write_long(write_pb + 12, completion);
+    bus.write_word(write_pb + 16, 0x7777);
+    bus.write_word(write_pb + 24, output as u16);
+    bus.write_long(write_pb + 32, buffer);
+    bus.write_long(write_pb + 36, count as u32);
+    disp.current_trap_word = 0xA003;
+    call(&mut disp, false, 0x03, &mut cpu, &mut bus).unwrap();
+    assert_eq!(disp.pending_serial_sync, Some(write_pb));
+    assert_eq!(bus.read_word(write_pb + 16), 0x7777);
+
+    assert_eq!(
+        serial_test_close(&mut disp, &mut cpu, &mut bus, output),
+        SERIAL_NO_ERR
+    );
+    assert_eq!(bus.read_word(write_pb + 16) as i16, -27);
+    assert_eq!(bus.read_long(write_pb + 40), 0);
+    assert_eq!(bus.read_long(write_pb + 12), 0);
+    assert!(disp.service_pending_serial_sync(&mut cpu));
+    assert_eq!(cpu.read_reg(Register::D0) as i32 as i16, -27);
+    assert_eq!(disp.pending_serial_sync, None);
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(disp.serial_poll_host_output(&mut bus), 0);
+    assert!(disp.pending_file_completions.is_empty());
+    assert_eq!(
+        open_serial_test_driver(&mut disp, &mut cpu, &mut bus, b".AOut"),
+        output
+    );
+}
+
+#[test]
+#[cfg(not(all(unix, feature = "serial-unix")))]
+fn serial_configured_path_open_fails_without_unix_feature() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.configure_serial_port_path(0, std::path::PathBuf::from("configured-serial-device"));
+    let pb = SERIAL_TEST_PB;
+    bus.fill_bytes(pb, 64, 0);
+    setup_param_block(&mut bus, &mut cpu, pb, b".AOut");
+    bus.write_word(pb + 16, 0x7FFF);
+    bus.write_word(pb + 24, 0x7777);
+
+    call(&mut disp, false, 0x00, &mut cpu, &mut bus).unwrap();
+
+    assert_eq!(
+        cpu.read_reg(Register::D0) as i32,
+        SERIAL_OPEN_ERR as i32,
+        "configured host paths must fail cleanly without serial-unix"
+    );
+    assert_eq!(bus.read_word(pb + 16) as i16, SERIAL_OPEN_ERR);
+    assert_eq!(bus.read_word(pb + 24), 0);
+    assert!(disp.synthetic_drivers.is_empty());
 }
